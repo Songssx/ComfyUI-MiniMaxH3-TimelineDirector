@@ -106,6 +106,11 @@ class MiniMaxH3SegmentVideoInitialize(io.ComfyNode):
         )
 
     @classmethod
+    def fingerprint_inputs(cls, **kwargs):
+        # A new execution must not inherit temporary files from a previous one.
+        return uuid.uuid4().hex
+
+    @classmethod
     def execute(cls, finite_plan, continue_audio_latent):
         finite = _require_finite_plan(finite_plan)
         directory = _spill_root() / uuid.uuid4().hex
