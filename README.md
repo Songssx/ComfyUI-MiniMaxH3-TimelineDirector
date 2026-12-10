@@ -58,9 +58,10 @@ The plugin now natively supports the [Tela](https://github.com/sfumato-ai/tela) 
 - **Zero workflow or UI changes**: Keep using the existing nodes, connections, and bundled example workflows unchanged.
 - **Full one-stage & SelfLift two-stage coverage**: Accelerates both one-stage sampling and SelfLift progressive two-stage sampling (e.g. 8 total steps split into `6 low-res + latent lift + 2 high-res`), preserving dynamic per-step Drift-Control prefix masks, Soft AV audio continuation, and locked original audio.
 - **Automatic fallback**: Automatically falls back to native ComfyUI sampling when the patched Tela runtime library is absent or when unsupported options (such as LoRAs, custom patches, or unsupported samplers) are attached.
-- **VRAM budget & controls**:
+- **Installation, VRAM budget & controls**:
+  - **Windows x64 prebuilt runtime (recommended)**: Download [**tela-director-windows-x86_64-cu13.zip**](https://github.com/Songssx/ComfyUI-MiniMaxH3-TimelineDirector/releases/download/tela-runtime-v0.5.18/tela-director-windows-x86_64-cu13.zip) from GitHub Releases (multi-arch `sm_80/86/89/90/120` covering RTX 30/40/50 series, A100, and H100; requires PyTorch `cu130` or CUDA 13 Toolkit), extract it directly into `ComfyUI/custom_nodes/ComfyUI-MiniMaxH3-TimelineDirector/` so `tela_runtime/director/h3.dll` is present, and restart ComfyUI.
+  - **Build from source / Linux**: Build `h3.dll` / `libh3.so` from [sfumato-ai/tela](https://github.com/sfumato-ai/tela) `v0.5.18` with [tela_handoff.patch](tela_handoff.patch), then place it under `tela_runtime/director/` or point `TIMELINE_DIRECTOR_TELA_LIB` to it. Large binaries are hosted on GitHub Releases rather than committed to Git.
   - Automatically plans resident DiT blocks and streaming from live available VRAM; set `TELA_VRAM_BUDGET` (e.g. `16gb`, `12gb`) before starting ComfyUI to cap VRAM usage explicitly.
-  - Place `h3.dll` (or `libh3.so` on Linux) built from upstream Tela with [tela_handoff.patch](tela_handoff.patch) into `tela_runtime/director/` (or point `TIMELINE_DIRECTOR_TELA_LIB` to it) to activate acceleration automatically. Large binaries are not committed to Git.
   - Set `TIMELINE_DIRECTOR_DISABLE_TELA=1` to force native ComfyUI sampling for A/B comparison.
 
 ### Two directly generated, approximately one-minute examples

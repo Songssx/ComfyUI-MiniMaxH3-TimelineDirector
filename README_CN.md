@@ -49,9 +49,10 @@
 - **零工作流改动**：用户无需更换节点、重新连线或修改原有示例工作流，原有全功能合一工作流与低内存视频输出工作流均可原样使用。
 - **完整覆盖一采与 SelfLift 二采**：同时支持普通一采与 SelfLift 两阶段采样（例如总 8 步、`6 步低清 + Latent 放大 + 2 步高清`），完整保留分段 Drift-Control 动态前缀遮罩、Soft AV 音频续接以及原音锁定语义。
 - **自动回退**：未检测到带交接接口的 Tela 运行时库，或当前模型挂载了 LoRA / 自定义补丁 / 不支持的采样器时，自动无缝回退到 ComfyUI 原生采样，不影响原有功能。
-- **显存规划与环境变量**：
+- **显存规划与安装启用**：
+  - **Windows x64 预编译包（推荐，开箱即用）**：从 GitHub Release 下载 [**tela-director-windows-x86_64-cu13.zip**](https://github.com/Songssx/ComfyUI-MiniMaxH3-TimelineDirector/releases/download/tela-runtime-v0.5.18/tela-director-windows-x86_64-cu13.zip)（支持 RTX 30/40/50 系及 A100/H100，`sm_80/86/89/90/120`，适配 PyTorch `cu130` 或 CUDA 13 Toolkit），直接解压到插件根目录 `ComfyUI/custom_nodes/ComfyUI-MiniMaxH3-TimelineDirector/`（使 `tela_runtime/director/h3.dll` 就位），重启 ComfyUI 即自动生效。
+  - **自行编译 / Linux**：可基于上游 [sfumato-ai/tela](https://github.com/sfumato-ai/tela) `v0.5.18` 应用本仓库 [tela_handoff.patch](tela_handoff.patch) 编译 `h3.dll` / `libh3.so`，放入 `tela_runtime/director/` 或通过环境变量 `TIMELINE_DIRECTOR_TELA_LIB` 指定完整路径。
   - 默认自动根据当前剩余显存规划常驻 DiT block 数量与流式换页；如需手动设定显存上限，可在启动 ComfyUI 前设置 `TELA_VRAM_BUDGET`（例如 `16gb`、`12gb`）。
-  - 将基于上游 Tela 并应用本仓库 [tela_handoff.patch](tela_handoff.patch) 编译的 `h3.dll`（Linux 为 `libh3.so`）放入插件目录下的 `tela_runtime/director/`（或通过 `TIMELINE_DIRECTOR_TELA_LIB` 指定完整路径）即可自动启用。
   - 如需临时关闭 Tela 做原生对比，可设置 `TIMELINE_DIRECTOR_DISABLE_TELA=1`。
 
 ### 约一分钟直接生成案例
