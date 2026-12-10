@@ -138,6 +138,114 @@ def main():
     # Audio has an independent mask: locked source audio remains untouched
     # even while the video prefix is dynamically released.
     assert torch.count_nonzero(state.current_audio_mask) == 0
+
+    # Regression: ModelPatcher.clone() shares the same _DriftControlMaskState
+    # reference between low_model and high_model. progressive_sample() must NOT
+    # configure the high-resolution stage before low-resolution sampling runs.
+    import os
+    import comfy.k_diffusion.sampling
+    import comfy.model_sampling
+    import comfy.nested_tensor
+    import comfy.samplers
+    import comfy.sample
+    import latent_preview
+    selflift_nodes = sys.modules["minimax_h3_drift_control_smoke.selflift_runtime.nodes"]
+
+    class _IdentityFormat:
+        spacial_downscale_ratio = 16
+        def process_in(self, x): return x
+        def process_out(self, x): return x
+
+    class _StubInner:
+        model_type = _FlowAV()
+        def process_latent_in(self, x): return x
+        def process_latent_out(self, x): return x
+
+    class _RectFlow(comfy.model_sampling.ModelSamplingDiscreteFlow, comfy.model_sampling.CONST):
+        pass
+
+    class _SharedStatePatcher:
+        def __init__(self, options=None):
+            self.model = _StubInner()
+            self.load_device = torch.device("cpu")
+            self.model_options = dict(options) if options is not None else {}
+            self._ms = _RectFlow()
+            self._ms.set_parameters(shift=12.0)
+            self._fmt = _IdentityFormat()
+        def clone(self):
+            # Matches comfy.utils.deepcopy_list_dict: shallow-copies dict while
+            # sharing the _DriftControlMaskState instance by reference.
+            return _SharedStatePatcher(self.model_options)
+        def get_model_object(self, name):
+            if name == "model_sampling":
+                return self._ms
+            if name == "latent_format":
+                return self._fmt
+            return None
+        def set_model_denoise_mask_function(self, fn):
+            self.model_options["denoise_mask_function"] = fn
+        def add_wrapper_with_key(self, wrapper_type, key, wrapper):
+            self.model_options.setdefault("wrappers", {}).setdefault(wrapper_type, {})[key] = wrapper
+
+    full_v = torch.zeros((1, 24, 7, 8, 12), dtype=torch.float32)
+    full_a = torch.zeros((1, 32, 2, 16), dtype=torch.float32)
+    full_vmask = torch.ones((1, 1, 7, 8, 12), dtype=torch.float32)
+    full_vmask[:, :, :2] = 0.0
+    full_amask = torch.zeros((1, 1, 1, 16), dtype=torch.float32)
+    reg_latent = {
+        "samples": comfy.nested_tensor.NestedTensor((full_v, full_a)),
+        "noise_mask": comfy.nested_tensor.NestedTensor((full_vmask, full_amask)),
+    }
+    reg_sigmas = torch.tensor([1.0, 0.85, 0.65, 0.35, 0.0], dtype=torch.float32)
+    reg_model = drift.install_drift_control_av_model(
+        _SharedStatePatcher(), reg_latent, reg_sigmas, prefix_steps=2,
+    )
+    stage_shapes = []
+    orig_sample = comfy.samplers.sample
+    orig_fix = comfy.sample.fix_empty_latent_channels
+    orig_cb = latent_preview.prepare_callback
+    prev_disable = os.environ.get("TIMELINE_DIRECTOR_DISABLE_TELA")
+    try:
+        os.environ["TIMELINE_DIRECTOR_DISABLE_TELA"] = "1"
+        comfy.sample.fix_empty_latent_channels = lambda m, s, *a, **k: s
+        latent_preview.prepare_callback = lambda m, steps: (lambda *a, **k: None)
+
+        def _fake_sample(m, noise, pos, neg, cfg, dev, sampler, sigmas, model_options,
+                         latent_image=None, denoise_mask=None, callback=None, **kw):
+            st = model_options["minimax_h3_timeline_drift_control_av"]
+            stage_shapes.append(st.video_shape)
+            v_s, a_s = latent_image.unbind()
+            vm, am = denoise_mask.unbind()
+            packed_m = torch.cat((
+                vm.expand_as(v_s).reshape(1, 1, -1),
+                am.expand_as(a_s).reshape(1, 1, -1),
+            ), dim=-1)
+            # This call crashed before the fix when high_drift_state overwrote
+            # the shared video_shape before Stage 1 executed.
+            model_options["denoise_mask_function"](sigmas[0:1], packed_m, {"sigmas": sigmas})
+            steps = int(sigmas.numel()) - 1
+            for step in range(steps):
+                callback(step, latent_image, latent_image, steps)
+            return latent_image
+
+        comfy.samplers.sample = _fake_sample
+        euler = comfy.samplers.KSAMPLER(comfy.k_diffusion.sampling.sample_euler)
+        selflift_nodes.progressive_sample(
+            reg_model, [(torch.zeros((1, 4, 5120)), {})], [(torch.zeros((1, 4, 5120)), {})],
+            None, reg_latent, euler, reg_sigmas, seed=7, cfg=1.0,
+            transition_step=2, lowres_scale=0.5, rho=0.0, w_min=0.5, w_max=1.0,
+            latent_upsample="nearest",
+        )
+    finally:
+        comfy.samplers.sample = orig_sample
+        comfy.sample.fix_empty_latent_channels = orig_fix
+        latent_preview.prepare_callback = orig_cb
+        if prev_disable is None:
+            os.environ.pop("TIMELINE_DIRECTOR_DISABLE_TELA", None)
+        else:
+            os.environ["TIMELINE_DIRECTOR_DISABLE_TELA"] = prev_disable
+
+    assert stage_shapes == [(1, 24, 7, 4, 6), (1, 24, 7, 8, 12)], f"Unexpected stage shapes: {stage_shapes}"
     print("drift control AV smoke test: PASS")
 
 

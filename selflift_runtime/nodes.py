@@ -563,11 +563,6 @@ def progressive_sample(model, positive, negative, vae, latent_image, sampler, si
         low_drift_state.configure_selflift_stage(
             (b, c, t, h, w), m_low, auxiliary_masks[0], hard_lock=False
         )
-    high_drift_state = high_model.model_options.get(_DRIFT_CONTROL_KEY)
-    if callable(getattr(high_drift_state, "configure_selflift_stage", None)):
-        high_drift_state.configure_selflift_stage(
-            (b, c, t, H, W), m_full, auxiliary_masks[0], hard_lock=False
-        )
 
     use_tela = False
     tela_ck_low = tela_ck_high = tela_sampler = None
@@ -799,6 +794,11 @@ def progressive_sample(model, positive, negative, vae, latent_image, sampler, si
         log_memory("transition end / high_resolution start", model.load_device)
 
         high_timer = _StageTimer("high_resolution", model.load_device, (H, W), resolution_scale)
+        high_drift_state = high_model.model_options.get(_DRIFT_CONTROL_KEY)
+        if callable(getattr(high_drift_state, "configure_selflift_stage", None)):
+            high_drift_state.configure_selflift_stage(
+                (b, c, t, H, W), m_full, auxiliary_masks[0], hard_lock=False
+            )
         out = None
         if use_tela:
             video_clean_high = latent_format.process_in(video_anchor.float())
