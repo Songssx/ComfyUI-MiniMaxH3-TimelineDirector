@@ -26,6 +26,7 @@ from .drift_control_av import (
     install_drift_control_av_model,
 )
 from .selflift_runtime.h3_upscaler import checkpoint_is_h3_compatible
+from .tela_handoff import can_use_tela_single_stage, sample_single_stage_tela
 from .minimax_h3_timeline_director import (
     TimelinePlan,
     _require_timeline_plan,
@@ -1255,6 +1256,81 @@ class MiniMaxH3FiniteLoopOutput(io.ComfyNode):
         return io.NodeOutput(last_latent, images, audio, status)
 
 
+class MiniMaxH3InternalSampler(io.ComfyNode):
+    """Internal one-stage H3 sampler that accelerates via Tela with native fallback."""
+
+    @classmethod
+    def define_schema(cls):
+        return io.Schema(
+            node_id="MiniMaxH3InternalSampler",
+            display_name="MiniMax H3 Internal Sampler",
+            category="MiniMax H3/Internal",
+            is_dev_only=True,
+            inputs=[
+                io.Model.Input("model"),
+                io.Conditioning.Input("positive"),
+                io.Latent.Input("latent_image"),
+                io.Sampler.Input("sampler"),
+                io.Sigmas.Input("sigmas"),
+                io.Int.Input("seed", default=0, min=0, max=0xFFFFFFFFFFFFFFFF),
+            ],
+            outputs=[io.Latent.Output(display_name="Sampled Latent")],
+        )
+
+    @classmethod
+    def execute(cls, model, positive, latent_image, sampler, sigmas, seed):
+        result = sample_single_stage_tela(
+            model=model,
+            positive=positive,
+            latent_image=latent_image,
+            sampler=sampler,
+            sigmas=sigmas,
+            seed=int(seed),
+            cfg=1.0,
+        )
+        if result is not None:
+            return io.NodeOutput(result)
+
+        import comfy.model_management
+        import comfy.sample
+        import comfy.samplers
+        import comfy.utils
+        import latent_preview
+
+        samples = comfy.sample.fix_empty_latent_channels(
+            model,
+            latent_image["samples"],
+            latent_image.get("downscale_ratio_spacial", None),
+            latent_image.get("downscale_ratio_temporal", None),
+        )
+        noise = comfy.sample.prepare_noise(samples, int(seed), latent_image.get("batch_index", None))
+        total_steps = max(1, int(sigmas.shape[-1]) - 1)
+        callback = latent_preview.prepare_callback(model, total_steps)
+        disable_pbar = not comfy.utils.PROGRESS_BAR_ENABLED
+        out = comfy.samplers.sample(
+            model,
+            noise,
+            positive,
+            positive,
+            1.0,
+            model.load_device,
+            sampler,
+            sigmas,
+            model.model_options,
+            latent_image=samples,
+            denoise_mask=latent_image.get("noise_mask"),
+            callback=callback,
+            disable_pbar=disable_pbar,
+            seed=int(seed),
+        )
+        output = latent_image.copy()
+        output["samples"] = out.to(
+            device=comfy.model_management.intermediate_device(),
+            dtype=comfy.model_management.intermediate_dtype(),
+        )
+        return io.NodeOutput(output)
+
+
 class MiniMaxH3FiniteSegmentSampler(io.ComfyNode):
     """Expand a finite plan into a standard acyclic sampling graph."""
 
@@ -1367,6 +1443,13 @@ class MiniMaxH3FiniteSegmentSampler(io.ComfyNode):
                     negative=continuation.out(0), vae=vae,
                     latent_image=sampling_latent, sampler=sampler, sigmas=sigmas,
                     seed=int(seed), cfg=1.0, **selflift_settings,
+                )
+            elif can_use_tela_single_stage(model, sampler, sigmas):
+                sampled = graph.node(
+                    "MiniMaxH3InternalSampler", id=f"sample_{number}",
+                    model=continuation.out(3), positive=continuation.out(0),
+                    latent_image=sampling_latent, sampler=sampler, sigmas=sigmas,
+                    seed=int(seed),
                 )
             else:
                 noise = graph.node("RandomNoise", id=f"noise_{number}", noise_seed=int(seed))

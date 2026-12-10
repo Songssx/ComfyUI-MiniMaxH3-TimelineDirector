@@ -42,6 +42,18 @@
 同一套工作流可以完成文生视频、参考图生视频、参考音频生视频、图片加音频、参考视频编辑、
 人物替换、动作迁移、数字人对口型以及无明显劣化、无可见接缝的多段长视频生成。
 
+## Tela 内部加速支持（无感知兼容原有工作流）
+
+插件现已在内部采样链路中原生支持 [Tela](https://github.com/sfumato-ai/tela) 加速引擎：
+
+- **零工作流改动**：用户无需更换节点、重新连线或修改原有示例工作流，原有全功能合一工作流与低内存视频输出工作流均可原样使用。
+- **完整覆盖一采与 SelfLift 二采**：同时支持普通一采与 SelfLift 两阶段采样（例如总 8 步、`6 步低清 + Latent 放大 + 2 步高清`），完整保留分段 Drift-Control 动态前缀遮罩、Soft AV 音频续接以及原音锁定语义。
+- **自动回退**：未检测到带交接接口的 Tela 运行时库，或当前模型挂载了 LoRA / 自定义补丁 / 不支持的采样器时，自动无缝回退到 ComfyUI 原生采样，不影响原有功能。
+- **显存规划与环境变量**：
+  - 默认自动根据当前剩余显存规划常驻 DiT block 数量与流式换页；如需手动设定显存上限，可在启动 ComfyUI 前设置 `TELA_VRAM_BUDGET`（例如 `16gb`、`12gb`）。
+  - 将基于上游 Tela 并应用本仓库 [tela_handoff.patch](tela_handoff.patch) 编译的 `h3.dll`（Linux 为 `libh3.so`）放入插件目录下的 `tela_runtime/director/`（或通过 `TIMELINE_DIRECTOR_TELA_LIB` 指定完整路径）即可自动启用。
+  - 如需临时关闭 Tela 做原生对比，可设置 `TIMELINE_DIRECTOR_DISABLE_TELA=1`。
+
 ### 约一分钟直接生成案例
 
 下面两段均为插件一次执行直接生成的 `52.625 秒 / 1263 帧 / 24fps` 成片。点击缩略图播放或下载原始 MP4；
@@ -69,6 +81,7 @@
 - **2026-09-15**：合并社区 [PR #9](https://github.com/Songssx/ComfyUI-MiniMaxH3-TimelineDirector/pull/9)，修复 Nodes 2.0 下时间线 DOM 控件宽度同步；感谢 `permissionnine9` 的贡献。
 - **2026-10-08**：合并社区 [PR #17](https://github.com/Songssx/ComfyUI-MiniMaxH3-TimelineDirector/pull/17)（`spill-seg-offload`），加入逐段帧卸载及可选 FP16 合并缓存；感谢 `FangZhangTNS` 的贡献。
 - **2026-10-14**：新增“MiniMax H3 有限分段采样(低内存版本)”与配套示例工作流，逐段解码、编码和清理后再合并视频；同时修复图片/音频删除按钮被拖拽层遮挡的问题。
+- **2026-12-10**：在插件内部透明接入 Tela 加速引擎，支持一采及 SelfLift 6+2 二采、分段 Drift-Control 动态前缀遮罩与原音锁定；保持原有节点与示例工作流完全不变，未启用或遇到不支持配置时自动回退 ComfyUI 原生采样。
 
 一个为 ComfyUI 原生 **MiniMax H3 Reference to Video** 工作流设计的可视化参考素材时间线。它将参考视频、视频原声、固定 Guide、独立图片和独立音频集中到一个类似剪辑软件的界面中。
 
@@ -90,6 +103,7 @@
 - 全局与分段提示词：全局提示词可复用于全部片段；任意分段提示词启用后，全局提示词自动失效且要求补全每一段。
 - 显存保护：素材在解码时按节点 `width × height` 调整分辨率。
 - 内置二采：每个分段可先低清采样、再通过 H3 Latent Upscaler 放大并完成高清采样；长视频会同时延续上一段原生低清尾部和高清 Drift-Control 上下文，无需安装 `comfyui-SelfLift`。
+- 内部 Tela 加速：放置支持边界交接补丁的 Tela 运行库后，一采与 SelfLift 二采自动走 Tela 高速推理，原有工作流和界面无需任何调整，且支持 `TELA_VRAM_BUDGET` 显存上限控制与自动原生回退。
 - 长视频数字人：锁定原声走原生 AV mask/sigma 路径，在分段和二采模式下保持音频内容及口型引导。
 - 音频输出：可分别输出时间线视频原声合并结果和独立参考音频合并结果。
 - 状态保存：时间线编辑状态会写入 ComfyUI 工作流 JSON。
@@ -260,6 +274,7 @@ Drift-Control AV 基于 GPL-3.0 项目
 ## 致谢与参考
 
 - 特别感谢 [facok/comfyui-SelfLift](https://github.com/facok/comfyui-SelfLift) 提供的 SelfLift 渐进分辨率二采技术。本插件在其思路和实现基础上针对 MiniMax H3 AV Latent、原生音频 mask/sigma、低清/高清长视频续接及接缝处理进行了深度适配，并将运行模块内置到插件中。
+- 感谢 [sfumato-ai/tela](https://github.com/sfumato-ai/tela) 提供的 MiniMax H3 高性能推理引擎；本插件通过 [tela_handoff.patch](tela_handoff.patch) 扩展了阶段边界交接与动态前缀遮罩接口，实现与 SelfLift 二采及 Drift-Control 分段续接的无缝融合。
 - MiniMax H3 学习型 Latent Upscaler 的结构兼容参考了 [LBH-123-AI/Comfyui_Minimax_h3_latent_Upscaler](https://github.com/LBH-123-AI/Comfyui_Minimax_h3_latent_Upscaler)。
 - 本项目的 Omni 提示词桥及提示词工作流参考并适配了 [pytraveler/MiniMax-H3-Prompt-Rewriter-ComfyUI](https://github.com/pytraveler/MiniMax-H3-Prompt-Rewriter-ComfyUI)。
 - MiniMax H3 提示词结构与模型使用方式请参考 [MiniMax-AI/MiniMax-H3](https://github.com/MiniMax-AI/MiniMax-H3)。

@@ -8,6 +8,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Thi
 
 ### Added
 
+- Add transparent internal Tela acceleration (`tela_handoff.py` and `tela_handoff.patch`) for MiniMax H3 one-stage and SelfLift two-stage (e.g. 6+2) sampling, preserving Drift-Control dynamic prefix masks, Soft AV audio continuation, and locked audio without changing user-facing nodes or existing example workflows. Falls back automatically to native ComfyUI sampling when Tela is unavailable or unsupported model patches are active; supports `TELA_VRAM_BUDGET`, `TIMELINE_DIRECTOR_TELA_LIB`, and `TIMELINE_DIRECTOR_DISABLE_TELA=1`.
 - Add independent per-video reference width and height controls. Values are aligned to H3's 32-pixel grid and flow through reference-video and Guide decoding without changing the generated-video canvas.
 - Add a low-memory finite segment VIDEO sampler that encodes each decoded segment to ComfyUI's temporary directory and joins encoded sources without retaining the full RGB timeline. It saves no latent checkpoints and cleans temporary spill files.
 - Add a matching all-in-one low-memory example workflow that connects the sampler's `VIDEO` output directly to `SaveVideo`.

@@ -34,6 +34,11 @@ from . import h3_tiling
 from . import h3_tst
 from .diagnostics import log_memory
 
+try:
+    from .. import tela_handoff as _tela_handoff
+except ImportError:
+    _tela_handoff = None
+
 
 _LOW_CARRY_KEY = "selflift_low_resolution_carry"
 _PREVIOUS_LOW_CARRY_KEY = "selflift_previous_low_resolution_carry"
@@ -551,188 +556,379 @@ def progressive_sample(model, positive, negative, vae, latent_image, sampler, si
     # update is discarded and rebuilt after the resolution transition, preserving NFE.
     resolution_scale = (getattr(model.get_model_object("latent_format"), "spacial_downscale_ratio", 1)
                         if video else getattr(model.get_model_object("latent_format"), "spacial_downscale_ratio", 1))
+    latent_format = model.get_model_object("latent_format")
     low_timer = _StageTimer("low_resolution", low_model.load_device, (h, w), resolution_scale)
     low_drift_state = low_model.model_options.get(_DRIFT_CONTROL_KEY)
     if callable(getattr(low_drift_state, "configure_selflift_stage", None)):
         low_drift_state.configure_selflift_stage(
             (b, c, t, h, w), m_low, auxiliary_masks[0], hard_lock=False
         )
-    log_memory("low_resolution start", low_model.load_device)
-    comfy.samplers.sample(low_model, noise_low, positive_low, negative_low, cfg, low_model.load_device,
-                          sampler, sigmas[:transition_step + 1], low_model.model_options,
-                          latent_image=low_latent, denoise_mask=low_noise_mask,
-                          callback=callback_low,
-                          disable_pbar=disable_pbar, seed=seed)
-    if low_evaluations != transition_step:
-        raise RuntimeError(f"SelfLift: expected {transition_step} low-resolution callbacks, received {low_evaluations}; check sampler wrappers")
-    low_timer.finish()
-    log_memory("low_resolution end", model.load_device)
-    transition_timer = _StageTimer("transition", model.load_device, (H, W), resolution_scale)
-    low_streams, nested = _streams(transition.pop("state"))
-    x0_streams, _ = _streams(transition.pop("x0"))
-    sigma_k = sigmas[transition_step - 1]
-    sigma_next = sigmas[transition_step]
-    auxiliary_next = [_euler_step(state.to(device), denoised.to(device), sigma_k, sigma_next)
-                      for state, denoised in zip(low_streams[1:], x0_streams[1:])]
-    latent_format = model.get_model_object("latent_format")
-    z0_low_vae = latent_format.process_out(x0_streams[0].float()).to(device)
-    del low_latent, noise_low, low_streams, x0_streams, positive_low, negative_low
-    transition_timer.mark("prepare_endpoint")
-    log_memory("transition endpoint_ready", model.load_device)
-
-    # Artifact-Aware Consistency Lift (Eqs. 4-9); skip branches the weights discard
-    need_pix = rho > 0.0 and w_max > 0.0
-    need_lat = not (rho >= 1.0 and w_min >= 1.0 and w_max >= 1.0)
-    temporal_split = (
-        min(int(drift_state.prefix_steps), int(z0_low_vae.shape[2]))
-        if drift_continuation and latent_lifter is not None else None
-    )
-    z_lat_vae, z_pix_vae = selflift.paired_lifts(
-        z0_low_vae, vae, (H, W), latent_upsample, latent_lifter,
-        need_lat=need_lat, need_pix=need_pix, temporal_split=temporal_split)
-    transition_timer.mark("paired_lifts")
-    log_memory("transition lifts_ready", model.load_device)
-    z_lat = latent_format.process_in(z_lat_vae) if z_lat_vae is not None else None
-    z_pix = latent_format.process_in(z_pix_vae) if z_pix_vae is not None else None
-    # Timeline continuation has already been resolved jointly at low
-    # resolution. Lift that complete prediction as one temporal volume; do not
-    # paste the predecessor's original high-resolution latent back afterward.
-    # Generic non-Drift inpainting retains SelfLift's original masked lift.
-    transition_mask = None if drift_continuation else m_full
-    z0_high = selflift.artifact_aware_consistency_lift(z_lat, z_pix, rho, w_min, w_max, mask=transition_mask)
-    if transition_mask is not None and not drift_continuation:
-        # restore the keep-region with the true original instead of any lifted estimate
-        m_cast = transition_mask.to(device=z0_high.device, dtype=z0_high.dtype)
-        clean_video_anchor = latent_format.process_in(video_anchor).to(z0_high)
-        blended = z0_high * m_cast + clean_video_anchor * (1.0 - m_cast)
-        z0_high = torch.where(m_cast == 0, clean_video_anchor, blended)
-        del clean_video_anchor, blended
-    if os.environ.get("SELFLIFT_DEBUG", "0") == "1":
-        _debug_dump(vae, {
-            "z0_low": z0_low_vae,
-            "z_lat": z_lat_vae,
-            "z_pix": z_pix_vae,
-            "z0_high": latent_format.process_out(z0_high),
-        })
-    low_resolution_carry = (
-        z0_low_vae.detach().to(
-            device=comfy.model_management.intermediate_device(),
-            dtype=comfy.model_management.intermediate_dtype(),
-        ).clone()
-        if video else None
-    )
-    z0_high = z0_high.to(device)
-    lifted_video_anchor = (
-        latent_format.process_out(z0_high).to(video_anchor)
-        if drift_continuation else None
-    )
-    if lifted_video_anchor is not None:
-        prefix_steps = min(
-            int(drift_state.prefix_steps),
-            int(lifted_video_anchor.shape[2]),
-            int(video_anchor.shape[2]),
-        )
-        lifted_video_anchor, seam_dc, seam_fade = _match_continuation_latent_dc(
-            lifted_video_anchor, video_anchor, prefix_steps
-        )
-        if seam_dc is not None:
-            # Keep the clean endpoint, the re-noised resume state and the
-            # high-pass anchor in the same corrected latent coordinate system.
-            z0_high = latent_format.process_in(lifted_video_anchor).to(z0_high)
-            logging.debug(
-                "[SelfLift seam DC] prefix=%d fade=%d clamp=%.3f max_abs=%.6f",
-                prefix_steps, seam_fade, _CONTINUATION_DC_CLAMP,
-                float(seam_dc.float().abs().max().item()),
-            )
-        del seam_dc
-    del z0_low_vae, z_lat_vae, z_pix_vae, z_lat, z_pix
-    transition_timer.mark("correction_and_debug")
-    log_memory("transition correction_ready", model.load_device)
-
-    # Re-noise the corrected video/image endpoint at the sigma of the reused model
-    # evaluation, then complete that Euler interval without another denoiser call.
-    video_noise = comfy.sample.prepare_noise(z0_high, (seed + 1) % (1 << 64),
-                                             latent_image.get("batch_index", None)).to(z0_high)
-    video_state = model_sampling.noise_scaling(sigma_k, video_noise, z0_high)
-    next_streams = [_euler_step(video_state, z0_high, sigma_k, sigma_next)] + auxiliary_next
-    del z0_high, video_noise, video_state, auxiliary_next
-    if native_av_mask:
-        # Maintain a second, full-resolution continuation chain alongside the
-        # native low-resolution carry. The current segment's complete low-res
-        # prediction is lifted first, then the preceding final HQ tail becomes
-        # the clean opening anchor for the remaining high-resolution steps.
-        # Drift-Control owns the temporal release; there is deliberately no
-        # post-sampling hard paste of this anchor.
-        high_video_anchor = video_anchor.clone()
-        if drift_continuation:
-            logging.debug(
-                "[SelfLift HQ continuation] previous final high-resolution tail "
-                "anchors %d opening token(s) through Drift-Control",
-                int(drift_state.prefix_steps),
-            )
-        # Audio deliberately remains the original clean stream so locked
-        # speech/music is preserved exactly throughout the high stage.
-        high_anchor_latent = _pack([high_video_anchor] + audio_streams, nested)
-        anchor_streams, _ = _streams(high_model.model.process_latent_in(high_anchor_latent))
-        noise_scale = float(getattr(model_sampling, "noise_scale", 1.0))
-        # Native inpaint needs a CLEAN anchor for both streams. Reconstruct
-        # resume noise so unmasked tokens start from SelfLift's lifted state:
-        # state = sigma * noise_scale * noise + (1-sigma) * clean.
-        # In locked video tokens use ordinary unit noise, not the potentially
-        # large solved residual (H3 uses a small noise augmentation on guides).
-        resume_noise_streams = []
-        for stream_index, (state, anchor) in enumerate(zip(next_streams, anchor_streams)):
-            sigma = sigma_next.to(device=state.device, dtype=state.dtype)
-            clean = anchor.to(device=state.device, dtype=state.dtype)
-            resumed_noise = (state - (1.0 - sigma) * clean) / (sigma * noise_scale)
-            if stream_index == 0:
-                guide_noise = comfy.sample.prepare_noise(
-                    clean, (seed + 1) % (1 << 64), latent_image.get("batch_index", None)
-                ).to(clean)
-                resumed_noise = torch.where(m_full.to(device=state.device) == 0, guide_noise, resumed_noise)
-                del guide_noise
-            resume_noise_streams.append(resumed_noise)
-        resume_latent = high_anchor_latent
-        resume_noise = _pack(resume_noise_streams, nested)
-        del anchor_streams, resume_noise_streams, resumed_noise, high_video_anchor
-    else:
-        resume_streams = [model_sampling.inverse_noise_scaling(sigma_next, s) for s in next_streams]
-        resume_latent = model.model.process_latent_out(_pack(resume_streams, nested))
-        resume_noise = _pack([torch.zeros_like(s) for s in resume_streams], nested)
-        del resume_streams
-    del next_streams
-    transition_timer.mark("renoise")
-    transition_timer.finish()
-    log_memory("transition end / high_resolution start", model.load_device)
-
-    high_evaluations = 0
-
-    def callback_high(step, x0, x, total):
-        nonlocal high_evaluations
-        step = high_evaluations
-        high_evaluations += 1
-        if high_evaluations > total_steps - transition_step:
-            raise RuntimeError("SelfLift: too many high-resolution callbacks for the Euler schedule")
-        result = callback(step + transition_step, x0, x, total_steps)
-        high_timer.mark(f"step {step + 1}/{total_steps - transition_step}" + (" (includes setup)" if step == 0 else ""))
-        return result
-
-    high_timer = _StageTimer("high_resolution", model.load_device, (H, W), resolution_scale)
     high_drift_state = high_model.model_options.get(_DRIFT_CONTROL_KEY)
     if callable(getattr(high_drift_state, "configure_selflift_stage", None)):
         high_drift_state.configure_selflift_stage(
             (b, c, t, H, W), m_full, auxiliary_masks[0], hard_lock=False
         )
-    if highres_tiling:
-        logging.debug("[TimelineDirector two-stage] automatic high-resolution tiling enabled")
-    out = comfy.samplers.sample(high_model, resume_noise, positive, negative, cfg, model.load_device,
-                                sampler, sigmas[transition_step:], high_model.model_options,
-                                latent_image=resume_latent, denoise_mask=high_noise_mask,
-                                callback=callback_high,
-                                disable_pbar=disable_pbar, seed=seed)
-    del resume_latent, resume_noise
-    if high_evaluations != total_steps - transition_step:
-        raise RuntimeError(f"SelfLift: expected {total_steps - transition_step} high-resolution callbacks, received {high_evaluations}; check sampler wrappers")
+
+    use_tela = False
+    tela_ck_low = tela_ck_high = tela_sampler = None
+    tela_lib = None
+    if _tela_handoff is not None and video and b == 1 and c == 24 and len(audio_streams) <= 1 and h % 2 == 0 and w % 2 == 0 and H % 2 == 0 and W % 2 == 0:
+        ck_low, samp_low, reason_low = _tela_handoff.check_tela_eligibility(
+            model, positive_low, sampler, cfg=cfg, highres_tiling=highres_tiling,
+        )
+        ck_high, samp_high, reason_high = _tela_handoff.check_tela_eligibility(
+            hires_base, positive, sampler, cfg=cfg, highres_tiling=highres_tiling,
+        )
+        if ck_low is not None and ck_high is not None and samp_low == samp_high:
+            tela_lib = _tela_handoff.find_director_library()
+            if tela_lib is not None:
+                use_tela = True
+                tela_ck_low, tela_ck_high, tela_sampler = ck_low, ck_high, samp_low
+        else:
+            logging.info(
+                "[TimelineDirector Tela] two-stage fallback to ComfyUI (low=%s, high=%s)",
+                reason_low, reason_high,
+            )
+
+    tela_engine = None
+    tela_audio_scale = 1.0
+    tela_video_shift = 12.0
+    tela_audio_shift = 3.0
+    try:
+        log_memory("low_resolution start", low_model.load_device)
+        if use_tela:
+            tela_video_shift, tela_audio_shift, tela_audio_scale = _tela_handoff.model_shifts_and_scale(
+                model, has_audio=bool(audio_streams),
+            )
+            video_clean_low = latent_format.process_in(low_anchor.float())
+            audio_clean_low = (
+                latent_format.process_in(audio_streams[0].float()) * tela_audio_scale
+                if audio_streams else None
+            )
+            noise_streams_low, _ = _streams(noise_low)
+            video_noise_low = noise_streams_low[0].float()
+            audio_noise_low = noise_streams_low[1].float() if len(noise_streams_low) > 1 else None
+            sigma0 = float(sigmas[0].item())
+            video_start_low = torch.lerp(video_clean_low, video_noise_low, sigma0)
+            audio_start_low = (
+                torch.lerp(audio_clean_low, audio_noise_low, sigma0)
+                if audio_clean_low is not None else None
+            )
+            req_low = _tela_handoff.build_director_request(
+                video_start=video_start_low,
+                video_clean=video_clean_low,
+                video_noise=video_noise_low,
+                audio_start=audio_start_low,
+                audio_clean=audio_clean_low,
+                audio_noise=audio_noise_low,
+                positive=positive_low,
+                sigmas=sigmas[:transition_step + 1],
+                seed=seed,
+                sampler_name=tela_sampler,
+                video_shift=tela_video_shift,
+                audio_shift=tela_audio_shift,
+                audio_scale=tela_audio_scale,
+                video_mask=m_low,
+                audio_mask=(auxiliary_masks[0] if auxiliary_masks else None),
+                drift_state=(low_drift_state if drift_continuation else None),
+            )
+            logging.info(
+                "[TimelineDirector Tela] two-stage low-res start: steps=%d/%d latent=%s drift=%s checkpoint=%s",
+                transition_step, total_steps, tuple(low_anchor.shape),
+                bool(drift_continuation), os.path.basename(tela_ck_low),
+            )
+            _tela_handoff.unload_comfy_vram()
+            try:
+                tela_engine = _tela_handoff.DirectorEngine(
+                    tela_lib, {"checkpoint": tela_ck_low, "preview": "off", "sampler": tela_sampler},
+                )
+                _, _, boundary_state_np, boundary_x0_np = _tela_handoff.run_packed_request(
+                    tela_engine, req_low, tag="selflift-low",
+                )
+                v_count = int(low_anchor.numel())
+                a_count = int(audio_streams[0].numel()) if audio_streams else 0
+                if boundary_state_np.size != v_count + a_count or boundary_x0_np.size != v_count + a_count:
+                    raise RuntimeError(
+                        f"Tela stage boundary size mismatch: got {boundary_state_np.size}/{boundary_x0_np.size}, "
+                        f"expected {v_count + a_count}"
+                    )
+                low_video_state = torch.from_numpy(boundary_state_np[:v_count]).reshape(low_anchor.shape)
+                low_video_x0 = torch.from_numpy(boundary_x0_np[:v_count]).reshape(low_anchor.shape)
+                if audio_streams:
+                    low_audio_state = torch.from_numpy(boundary_state_np[v_count:]).reshape(audio_streams[0].shape)
+                    low_audio_x0 = torch.from_numpy(boundary_x0_np[v_count:]).reshape(audio_streams[0].shape)
+                    low_streams = [low_video_state, low_audio_state]
+                    x0_streams = [low_video_x0, low_audio_x0]
+                else:
+                    low_streams = [low_video_state]
+                    x0_streams = [low_video_x0]
+                del req_low, video_clean_low, audio_clean_low, noise_streams_low, video_noise_low, audio_noise_low, video_start_low, audio_start_low
+                try:
+                    preview_video = torch.nn.functional.interpolate(
+                        low_video_x0.float(), size=(t, H, W), mode="trilinear", align_corners=False
+                    )
+                    preview_x0 = _pack([preview_video] + x0_streams[1:], nested)
+                    callback(transition_step - 1, preview_x0, preview_x0, total_steps)
+                    del preview_video, preview_x0
+                except Exception:
+                    pass
+                logging.info("[TimelineDirector Tela] two-stage low-res complete")
+            except comfy.model_management.InterruptProcessingException:
+                raise
+            except Exception as exc:
+                logging.warning("[TimelineDirector Tela] low-res runtime fallback to ComfyUI: %s", exc)
+                if tela_engine is not None:
+                    tela_engine.close()
+                    tela_engine = None
+                use_tela = False
+
+        if not use_tela:
+            comfy.samplers.sample(low_model, noise_low, positive_low, negative_low, cfg, low_model.load_device,
+                                  sampler, sigmas[:transition_step + 1], low_model.model_options,
+                                  latent_image=low_latent, denoise_mask=low_noise_mask,
+                                  callback=callback_low,
+                                  disable_pbar=disable_pbar, seed=seed)
+            if low_evaluations != transition_step:
+                raise RuntimeError(f"SelfLift: expected {transition_step} low-resolution callbacks, received {low_evaluations}; check sampler wrappers")
+            low_streams, nested = _streams(transition.pop("state"))
+            x0_streams, _ = _streams(transition.pop("x0"))
+
+        low_timer.finish()
+        log_memory("low_resolution end", model.load_device)
+        transition_timer = _StageTimer("transition", model.load_device, (H, W), resolution_scale)
+        sigma_k = sigmas[transition_step - 1]
+        sigma_next = sigmas[transition_step]
+        auxiliary_next = [_euler_step(state.to(device), denoised.to(device), sigma_k, sigma_next)
+                          for state, denoised in zip(low_streams[1:], x0_streams[1:])]
+        z0_low_vae = latent_format.process_out(x0_streams[0].float()).to(device)
+        del low_latent, noise_low, low_streams, x0_streams, positive_low, negative_low
+        transition_timer.mark("prepare_endpoint")
+        log_memory("transition endpoint_ready", model.load_device)
+
+        # Artifact-Aware Consistency Lift (Eqs. 4-9); skip branches the weights discard
+        need_pix = rho > 0.0 and w_max > 0.0
+        need_lat = not (rho >= 1.0 and w_min >= 1.0 and w_max >= 1.0)
+        if tela_engine is not None:
+            if tela_ck_high != tela_ck_low:
+                tela_engine.close()
+                tela_engine = None
+            elif need_pix:
+                tela_engine.free_vram()
+            elif torch.cuda.is_available():
+                try:
+                    free_bytes, _ = torch.cuda.mem_get_info()
+                    if free_bytes < 6 * (1024 ** 3):
+                        tela_engine.free_vram()
+                except Exception:
+                    tela_engine.free_vram()
+        temporal_split = (
+            min(int(drift_state.prefix_steps), int(z0_low_vae.shape[2]))
+            if drift_continuation and latent_lifter is not None else None
+        )
+        z_lat_vae, z_pix_vae = selflift.paired_lifts(
+            z0_low_vae, vae, (H, W), latent_upsample, latent_lifter,
+            need_lat=need_lat, need_pix=need_pix, temporal_split=temporal_split)
+        transition_timer.mark("paired_lifts")
+        log_memory("transition lifts_ready", model.load_device)
+        z_lat = latent_format.process_in(z_lat_vae) if z_lat_vae is not None else None
+        z_pix = latent_format.process_in(z_pix_vae) if z_pix_vae is not None else None
+        # Timeline continuation has already been resolved jointly at low
+        # resolution. Lift that complete prediction as one temporal volume; do not
+        # paste the predecessor's original high-resolution latent back afterward.
+        # Generic non-Drift inpainting retains SelfLift's original masked lift.
+        transition_mask = None if drift_continuation else m_full
+        z0_high = selflift.artifact_aware_consistency_lift(z_lat, z_pix, rho, w_min, w_max, mask=transition_mask)
+        if transition_mask is not None and not drift_continuation:
+            # restore the keep-region with the true original instead of any lifted estimate
+            m_cast = transition_mask.to(device=z0_high.device, dtype=z0_high.dtype)
+            clean_video_anchor = latent_format.process_in(video_anchor).to(z0_high)
+            blended = z0_high * m_cast + clean_video_anchor * (1.0 - m_cast)
+            z0_high = torch.where(m_cast == 0, clean_video_anchor, blended)
+            del clean_video_anchor, blended
+        if os.environ.get("SELFLIFT_DEBUG", "0") == "1":
+            _debug_dump(vae, {
+                "z0_low": z0_low_vae,
+                "z_lat": z_lat_vae,
+                "z_pix": z_pix_vae,
+                "z0_high": latent_format.process_out(z0_high),
+            })
+        low_resolution_carry = (
+            z0_low_vae.detach().to(
+                device=comfy.model_management.intermediate_device(),
+                dtype=comfy.model_management.intermediate_dtype(),
+            ).clone()
+            if video else None
+        )
+        z0_high = z0_high.to(device)
+        lifted_video_anchor = (
+            latent_format.process_out(z0_high).to(video_anchor)
+            if drift_continuation else None
+        )
+        if lifted_video_anchor is not None:
+            prefix_steps = min(
+                int(drift_state.prefix_steps),
+                int(lifted_video_anchor.shape[2]),
+                int(video_anchor.shape[2]),
+            )
+            lifted_video_anchor, seam_dc, seam_fade = _match_continuation_latent_dc(
+                lifted_video_anchor, video_anchor, prefix_steps
+            )
+            if seam_dc is not None:
+                # Keep the clean endpoint, the re-noised resume state and the
+                # high-pass anchor in the same corrected latent coordinate system.
+                z0_high = latent_format.process_in(lifted_video_anchor).to(z0_high)
+                logging.debug(
+                    "[SelfLift seam DC] prefix=%d fade=%d clamp=%.3f max_abs=%.6f",
+                    prefix_steps, seam_fade, _CONTINUATION_DC_CLAMP,
+                    float(seam_dc.float().abs().max().item()),
+                )
+            del seam_dc
+        del z0_low_vae, z_lat_vae, z_pix_vae, z_lat, z_pix
+        transition_timer.mark("correction_and_debug")
+        log_memory("transition correction_ready", model.load_device)
+
+        # Re-noise the corrected video/image endpoint at the sigma of the reused model
+        # evaluation, then complete that Euler interval without another denoiser call.
+        video_noise = comfy.sample.prepare_noise(z0_high, (seed + 1) % (1 << 64),
+                                                 latent_image.get("batch_index", None)).to(z0_high)
+        video_state = model_sampling.noise_scaling(sigma_k, video_noise, z0_high)
+        next_streams = [_euler_step(video_state, z0_high, sigma_k, sigma_next)] + auxiliary_next
+        del z0_high, video_noise, video_state, auxiliary_next
+        transition_timer.mark("renoise")
+        transition_timer.finish()
+        log_memory("transition end / high_resolution start", model.load_device)
+
+        high_timer = _StageTimer("high_resolution", model.load_device, (H, W), resolution_scale)
+        out = None
+        if use_tela:
+            video_clean_high = latent_format.process_in(video_anchor.float())
+            audio_clean_high = (
+                latent_format.process_in(audio_streams[0].float()) * tela_audio_scale
+                if audio_streams else None
+            )
+            guide_noise_high = comfy.sample.prepare_noise(
+                video_clean_high, (seed + 1) % (1 << 64), latent_image.get("batch_index", None)
+            ).float()
+            audio_noise_high = (
+                torch.zeros_like(audio_clean_high) if audio_clean_high is not None else None
+            )
+            req_high = _tela_handoff.build_director_request(
+                video_start=next_streams[0].float(),
+                video_clean=video_clean_high,
+                video_noise=guide_noise_high,
+                audio_start=(next_streams[1].float() if len(next_streams) > 1 else None),
+                audio_clean=audio_clean_high,
+                audio_noise=audio_noise_high,
+                positive=positive,
+                sigmas=sigmas[transition_step:],
+                seed=seed,
+                sampler_name=tela_sampler,
+                video_shift=tela_video_shift,
+                audio_shift=tela_audio_shift,
+                audio_scale=tela_audio_scale,
+                video_mask=m_full,
+                audio_mask=(auxiliary_masks[0] if auxiliary_masks else None),
+                drift_state=(high_drift_state if drift_continuation else None),
+            )
+            logging.info(
+                "[TimelineDirector Tela] two-stage high-res start: steps=%d/%d latent=%s drift=%s checkpoint=%s",
+                total_steps - transition_step, total_steps, (b, c, t, H, W),
+                bool(drift_continuation), os.path.basename(tela_ck_high),
+            )
+            _tela_handoff.unload_comfy_vram()
+            try:
+                if tela_engine is None:
+                    tela_engine = _tela_handoff.DirectorEngine(
+                        tela_lib, {"checkpoint": tela_ck_high, "preview": "off", "sampler": tela_sampler},
+                    )
+                video_np, audio_np, _, _ = _tela_handoff.run_packed_request(
+                    tela_engine, req_high, tag="selflift-high",
+                )
+                video_out = latent_format.process_out(
+                    torch.from_numpy(video_np).reshape(b, c, t, H, W)
+                )
+                out_streams = [video_out]
+                if audio_streams:
+                    audio_tensor = torch.from_numpy(audio_np).reshape(audio_streams[0].shape)
+                    if tela_audio_scale != 1.0:
+                        audio_tensor = audio_tensor / tela_audio_scale
+                    out_streams.append(latent_format.process_out(audio_tensor))
+                out = _pack(out_streams, nested)
+                del req_high, video_clean_high, audio_clean_high, guide_noise_high, audio_noise_high
+                try:
+                    callback(total_steps - 1, out, out, total_steps)
+                except Exception:
+                    pass
+                logging.info("[TimelineDirector Tela] two-stage high-res complete")
+            except comfy.model_management.InterruptProcessingException:
+                raise
+            except Exception as exc:
+                logging.warning("[TimelineDirector Tela] high-res runtime fallback to ComfyUI: %s", exc)
+                out = None
+            finally:
+                if tela_engine is not None:
+                    tela_engine.close()
+                    tela_engine = None
+
+        if out is None:
+            if native_av_mask:
+                high_video_anchor = video_anchor.clone()
+                if drift_continuation:
+                    logging.debug(
+                        "[SelfLift HQ continuation] previous final high-resolution tail "
+                        "anchors %d opening token(s) through Drift-Control",
+                        int(drift_state.prefix_steps),
+                    )
+                high_anchor_latent = _pack([high_video_anchor] + audio_streams, nested)
+                anchor_streams, _ = _streams(high_model.model.process_latent_in(high_anchor_latent))
+                noise_scale = float(getattr(model_sampling, "noise_scale", 1.0))
+                resume_noise_streams = []
+                for stream_index, (state, anchor) in enumerate(zip(next_streams, anchor_streams)):
+                    sigma = sigma_next.to(device=state.device, dtype=state.dtype)
+                    clean = anchor.to(device=state.device, dtype=state.dtype)
+                    resumed_noise = (state - (1.0 - sigma) * clean) / (sigma * noise_scale)
+                    if stream_index == 0:
+                        guide_noise = comfy.sample.prepare_noise(
+                            clean, (seed + 1) % (1 << 64), latent_image.get("batch_index", None)
+                        ).to(clean)
+                        resumed_noise = torch.where(m_full.to(device=state.device) == 0, guide_noise, resumed_noise)
+                        del guide_noise
+                    resume_noise_streams.append(resumed_noise)
+                resume_latent = high_anchor_latent
+                resume_noise = _pack(resume_noise_streams, nested)
+                del anchor_streams, resume_noise_streams, resumed_noise, high_video_anchor
+            else:
+                resume_streams = [model_sampling.inverse_noise_scaling(sigma_next, s) for s in next_streams]
+                resume_latent = model.model.process_latent_out(_pack(resume_streams, nested))
+                resume_noise = _pack([torch.zeros_like(s) for s in resume_streams], nested)
+                del resume_streams
+            high_evaluations = 0
+
+            def callback_high(step, x0, x, total):
+                nonlocal high_evaluations
+                step = high_evaluations
+                high_evaluations += 1
+                if high_evaluations > total_steps - transition_step:
+                    raise RuntimeError("SelfLift: too many high-resolution callbacks for the Euler schedule")
+                result = callback(step + transition_step, x0, x, total_steps)
+                high_timer.mark(f"step {step + 1}/{total_steps - transition_step}" + (" (includes setup)" if step == 0 else ""))
+                return result
+
+            if highres_tiling:
+                logging.debug("[TimelineDirector two-stage] automatic high-resolution tiling enabled")
+            out = comfy.samplers.sample(high_model, resume_noise, positive, negative, cfg, model.load_device,
+                                        sampler, sigmas[transition_step:], high_model.model_options,
+                                        latent_image=resume_latent, denoise_mask=high_noise_mask,
+                                        callback=callback_high,
+                                        disable_pbar=disable_pbar, seed=seed)
+            del resume_latent, resume_noise
+            if high_evaluations != total_steps - transition_step:
+                raise RuntimeError(f"SelfLift: expected {total_steps - transition_step} high-resolution callbacks, received {high_evaluations}; check sampler wrappers")
+        del next_streams
+    finally:
+        if tela_engine is not None:
+            tela_engine.close()
+            tela_engine = None
 
     if m_full is not None and not drift_continuation:
         # Final numerical ownership of the overlap belongs to the preceding

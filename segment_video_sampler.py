@@ -32,6 +32,7 @@ from .minimax_h3_finite_segments import (
     _selflift_settings,
     _silent_audio_interval,
 )
+from .tela_handoff import can_use_tela_single_stage
 
 
 SPILL_ROOT = "minimax_h3_segment_spill"
@@ -334,6 +335,13 @@ class MiniMaxH3FiniteSegmentVideoSampler(io.ComfyNode):
                     model=prepared.out(2), positive=prepared.out(0), negative=prepared.out(0),
                     vae=vae, latent_image=prepared.out(1), sampler=sampler, sigmas=sigmas,
                     seed=int(seed), cfg=1.0, **lift,
+                )
+            elif can_use_tela_single_stage(model, sampler, sigmas):
+                sampled = graph.node(
+                    "MiniMaxH3InternalSampler", id=f"video_sample_{number}",
+                    model=prepared.out(2), positive=prepared.out(0),
+                    latent_image=prepared.out(1), sampler=sampler, sigmas=sigmas,
+                    seed=int(seed),
                 )
             else:
                 noise = graph.node("RandomNoise", id=f"video_noise_{number}", noise_seed=int(seed))

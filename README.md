@@ -51,6 +51,18 @@ One workflow covers text-to-video, image-to-video, audio-reference generation, i
 reference-video editing, character replacement, motion transfer, digital-human lip sync, and
 multi-segment long videos without visible seams or progressive degradation.
 
+## Internal Tela acceleration (drop-in compatible with existing workflows)
+
+The plugin now natively supports the [Tela](https://github.com/sfumato-ai/tela) inference engine inside its sampling pipeline:
+
+- **Zero workflow or UI changes**: Keep using the existing nodes, connections, and bundled example workflows unchanged.
+- **Full one-stage & SelfLift two-stage coverage**: Accelerates both one-stage sampling and SelfLift progressive two-stage sampling (e.g. 8 total steps split into `6 low-res + latent lift + 2 high-res`), preserving dynamic per-step Drift-Control prefix masks, Soft AV audio continuation, and locked original audio.
+- **Automatic fallback**: Automatically falls back to native ComfyUI sampling when the patched Tela runtime library is absent or when unsupported options (such as LoRAs, custom patches, or unsupported samplers) are attached.
+- **VRAM budget & controls**:
+  - Automatically plans resident DiT blocks and streaming from live available VRAM; set `TELA_VRAM_BUDGET` (e.g. `16gb`, `12gb`) before starting ComfyUI to cap VRAM usage explicitly.
+  - Place `h3.dll` (or `libh3.so` on Linux) built from upstream Tela with [tela_handoff.patch](tela_handoff.patch) into `tela_runtime/director/` (or point `TIMELINE_DIRECTOR_TELA_LIB` to it) to activate acceleration automatically. Large binaries are not committed to Git.
+  - Set `TIMELINE_DIRECTOR_DISABLE_TELA=1` to force native ComfyUI sampling for A/B comparison.
+
 ### Two directly generated, approximately one-minute examples
 
 Both videos were produced in one plugin execution and are `52.625 seconds / 1263 frames / 24fps`.
@@ -79,6 +91,7 @@ it adds nothing to the plugin clone or installation size.
 - **2026-09-15** — Merged community [PR #9](https://github.com/Songssx/ComfyUI-MiniMaxH3-TimelineDirector/pull/9), fixing Nodes 2.0 DOM-widget width synchronization. Thanks to `permissionnine9`.
 - **2026-10-08** — Merged community [PR #17](https://github.com/Songssx/ComfyUI-MiniMaxH3-TimelineDirector/pull/17) (`spill-seg-offload`), adding per-segment frame eviction and optional FP16 merged-frame storage. Thanks to `FangZhangTNS`.
 - **2026-10-14** — Added **MiniMax H3 Low-Memory Segment Video Sampler** and its example workflow. It decodes, encodes, and releases each segment before encoded-video assembly; uploaded image/audio delete controls now stay clickable above drag surfaces.
+- **2026-12-10** — Integrated internal Tela acceleration transparently for both one-stage and SelfLift two-stage (e.g. 6+2) sampling, including dynamic Drift-Control prefix masks and locked audio, with zero workflow changes and automatic fallback to native ComfyUI sampling.
 
 An editable reference-media timeline for ComfyUI's native **MiniMax H3 Reference to Video** workflow. It brings reference videos, paired soundtracks, fixed Guides, standalone images, and standalone audio into one compact editing surface.
 
@@ -102,6 +115,7 @@ An editable reference-media timeline for ComfyUI's native **MiniMax H3 Reference
 - Global and per-segment prompts: the global prompt is reused only when all segment prompts are empty; entering any segment prompt requires completing every segment and disables the global prompt.
 - Decode-time resizing to the node's `width × height` for VRAM protection.
 - Built-in two-stage sampling for every segment, including native low-resolution tail carry, learned H3 latent lifting, and high-resolution Drift-Control continuation; `comfyui-SelfLift` is not required.
+- Transparent internal Tela acceleration for one-stage and SelfLift two-stage sampling when a patched Tela runtime library is present, with `TELA_VRAM_BUDGET` support and automatic native fallback.
 - In both one-stage and two-stage reference-video generation, enabled Video Original Audio is automatically locked through the native AV path and restored as one continuous original waveform. Disabling it fixes the AV audio stream and final master to silence; an explicitly uploaded locked audio asset takes priority.
 - Segmented digital-human generation with locked source audio on the native AV mask/sigma path, preserving the soundtrack and lip-sync guidance through two-stage sampling.
 - Separate merged outputs for timeline soundtracks and standalone reference audio.
@@ -265,6 +279,7 @@ under GPL-3.0. It remains experimental and is intended for same-shot long-chain 
 ## Credits
 
 - Special thanks to [facok/comfyui-SelfLift](https://github.com/facok/comfyui-SelfLift) for the SelfLift progressive-resolution sampling technology. This plugin deeply adapts that work for MiniMax H3 AV latents, native audio mask/sigma locking, low- and high-resolution long-video continuation, and seam handling, and bundles the required runtime.
+- Thanks to [sfumato-ai/tela](https://github.com/sfumato-ai/tela) for the high-performance MiniMax H3 engine; this plugin extends its packed request API via [tela_handoff.patch](tela_handoff.patch) for two-stage SelfLift boundary handoff and dynamic Drift-Control prefix masks.
 - MiniMax H3 learned latent-upscaler compatibility references [LBH-123-AI/Comfyui_Minimax_h3_latent_Upscaler](https://github.com/LBH-123-AI/Comfyui_Minimax_h3_latent_Upscaler).
 - The Omni bridge and prompt-generation workflow reference and adapt [pytraveler/MiniMax-H3-Prompt-Rewriter-ComfyUI](https://github.com/pytraveler/MiniMax-H3-Prompt-Rewriter-ComfyUI).
 - See [MiniMax-AI/MiniMax-H3](https://github.com/MiniMax-AI/MiniMax-H3) for the official model and prompt guidance.

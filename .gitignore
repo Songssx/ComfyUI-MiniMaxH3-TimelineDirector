@@ -23,5 +23,6 @@ __pycache__/
 *.pt
 *.pth
 preview_cache/
+tela_runtime/
 proxies/
 temp/
