@@ -29,10 +29,14 @@ from .drift_control_av import (
 _PLUGIN_ROOT = Path(__file__).resolve().parent
 _RUNTIME_ROOT = _PLUGIN_ROOT / "tela_runtime"
 _DRIFT_CONTROL_KEY = "minimax_h3_timeline_drift_control_av"
+_TELA_LORAS_KEY = "minimax_h3_timeline_tela_loras"
+_TELA_LORA_PATCH_UUID_KEY = "minimax_h3_timeline_tela_lora_patch_uuid"
+_VALID_LORA_MODES = ("auto", "branch", "fold", "ref")
 _SEGMENT_KINDS = ("text", "cond", "cond_audio", "ref_img", "ref_audio", "audio", "video")
 _DLL_DIR_HANDLES: list[Any] = []
 _DLL_DIRS_REGISTERED: set[str] = set()
 _RESOLVED_LIB_CACHE: tuple[str, Path | None] | None = None
+_BUILTIN_LORA_TRACKER_INSTALLED = False
 
 _Floats = ct.POINTER(ct.c_float)
 
@@ -171,9 +175,180 @@ def _encode_native_path(path: str | Path) -> bytes:
 
 
 def _encode_option(key: str, value: Any) -> bytes:
-    if key in ("checkpoint", "lora", "dwd_adapter", "text_encoder", "video_vae", "audio_vae"):
+    if key == "lora":
+        if isinstance(value, tuple) and len(value) == 3:
+            lora_path, strength, mode = value
+            return b"lora=" + _encode_native_path(lora_path) + f":{float(strength):g}:{mode}".encode("ascii")
+        if str(value) == "none":
+            return b"lora=none"
+        return b"lora=" + _encode_native_path(value)
+    if key in ("checkpoint", "dwd_adapter", "text_encoder", "video_vae", "audio_vae"):
         return key.encode("ascii") + b"=" + _encode_native_path(value)
     return f"{key}={value}".encode("utf-8")
+
+
+def build_engine_options(
+    checkpoint: str | Path,
+    sampler_name: str,
+    loras: tuple[tuple[str, float, str], ...] = (),
+) -> list[tuple[str, Any]]:
+    options: list[tuple[str, Any]] = [
+        ("checkpoint", checkpoint),
+        ("preview", "off"),
+        ("sampler", sampler_name),
+        ("lora", "none"),
+    ]
+    for lora_path, strength, mode in loras:
+        resolved_mode = "branch" if str(mode) == "auto" else str(mode)
+        options.append(("lora", (lora_path, float(strength), resolved_mode)))
+    return options
+
+
+def open_director_engine(
+    library: str | Path,
+    checkpoint: str | Path,
+    sampler_name: str,
+    loras: tuple[tuple[str, float, str], ...] = (),
+) -> DirectorEngine:
+    """Open a Tela DirectorEngine, auto-promoting ``auto`` LoRAs from ``branch`` to ``fold`` if Tela requires it."""
+    auto_indices = {i for i, (_, _, mode) in enumerate(loras) if mode == "auto"}
+    resolved: list[tuple[str, float, str]] = [
+        (p, float(s), "branch" if m == "auto" else str(m)) for p, s, m in loras
+    ]
+    while True:
+        try:
+            return DirectorEngine(library, build_engine_options(checkpoint, sampler_name, tuple(resolved)))
+        except RuntimeError as exc:
+            err = str(exc)
+            if "requires :fold" not in err or not auto_indices:
+                raise
+            candidates = [i for i in sorted(auto_indices) if resolved[i][2] != "fold"]
+            if not candidates:
+                raise
+            matched = [i for i in candidates if Path(resolved[i][0]).name in err]
+            to_promote = matched if matched else candidates
+            for idx in to_promote:
+                p, s, _ = resolved[idx]
+                resolved[idx] = (p, s, "fold")
+                logging.info(
+                    "[TimelineDirector Tela] auto-switched LoRA %s from branch to fold (DiT adapter override)",
+                    Path(p).name,
+                )
+
+
+def _is_minimax_h3_model(model: Any) -> bool:
+    inner = getattr(model, "model", None)
+    model_type = str(getattr(getattr(inner, "model_type", None), "name", ""))
+    return inner is not None and (inner.__class__.__name__ == "MiniMaxH3" or model_type == "FLOW_AV")
+
+
+def extract_tela_loras(model: Any) -> tuple[tuple[str, float, str], ...] | None:
+    """Return accounted Tela LoRA entries, ``()`` if unpatched, or ``None`` if untracked patches exist."""
+    if getattr(model, "object_patches", None):
+        return None
+    if getattr(model, "weight_wrapper_patches", None):
+        return None
+    patches = getattr(model, "patches", None)
+    options = getattr(model, "model_options", None) or {}
+    tracked = options.get(_TELA_LORAS_KEY)
+    tracked_uuid = options.get(_TELA_LORA_PATCH_UUID_KEY)
+    if not patches:
+        # No weight patches attached; if any ref-only or zero-patch LoRAs were explicitly
+        # tracked on this exact patch state, pass them through, otherwise empty.
+        if tracked and tracked_uuid == str(getattr(model, "patches_uuid", "")):
+            result = []
+            for item in tracked:
+                path_str = str(item.get("path", ""))
+                mode = str(item.get("mode", "branch"))
+                strength = float(item.get("strength", 0.0))
+                if not os.path.isfile(path_str) or mode not in _VALID_LORA_MODES:
+                    return None
+                if strength != 0.0:
+                    result.append((path_str, strength, mode))
+            return tuple(result)
+        return ()
+    if not tracked or tracked_uuid != str(getattr(model, "patches_uuid", "")):
+        return None
+    result = []
+    for item in tracked:
+        path_str = str(item.get("path", ""))
+        mode = str(item.get("mode", "branch"))
+        strength = float(item.get("strength", 0.0))
+        if not os.path.isfile(path_str) or not path_str.lower().endswith(".safetensors"):
+            return None
+        if mode not in _VALID_LORA_MODES:
+            return None
+        if strength != 0.0:
+            result.append((path_str, strength, mode))
+    return tuple(result)
+
+
+def record_tela_lora(
+    base_model: Any,
+    patched_model: Any,
+    lora_path: str | Path,
+    strength: float,
+    mode: str = "auto",
+) -> None:
+    """Record a LoRA applied to ``patched_model`` if all prior patches on ``base_model`` are accounted for."""
+    if patched_model is None or not _is_minimax_h3_model(patched_model):
+        return
+    prior = extract_tela_loras(base_model)
+    if prior is None:
+        # Base model already had untracked patches; invalidate tracking so Tela falls back safely.
+        opts = getattr(patched_model, "model_options", None)
+        if isinstance(opts, dict):
+            opts.pop(_TELA_LORAS_KEY, None)
+            opts.pop(_TELA_LORA_PATCH_UUID_KEY, None)
+        return
+    path_str = str(Path(lora_path).resolve())
+    if mode not in _VALID_LORA_MODES:
+        mode = "auto"
+    entries = [{"path": p, "strength": s, "mode": m} for p, s, m in prior]
+    if float(strength) != 0.0:
+        entries.append({"path": path_str, "strength": float(strength), "mode": mode})
+    opts = getattr(patched_model, "model_options", None)
+    if isinstance(opts, dict):
+        opts[_TELA_LORAS_KEY] = entries
+        opts[_TELA_LORA_PATCH_UUID_KEY] = str(getattr(patched_model, "patches_uuid", ""))
+
+
+def install_builtin_lora_tracker() -> None:
+    """Non-invasively tag MiniMax H3 models loaded via ComfyUI's built-in LoraLoader / LoraLoaderModelOnly."""
+    global _BUILTIN_LORA_TRACKER_INSTALLED
+    if _BUILTIN_LORA_TRACKER_INSTALLED:
+        return
+    try:
+        import folder_paths
+        import nodes as comfy_nodes
+
+        orig_load_lora = getattr(comfy_nodes.LoraLoader, "load_lora", None)
+        if orig_load_lora is None or getattr(orig_load_lora, "_timeline_director_tela_wrapped", False):
+            _BUILTIN_LORA_TRACKER_INSTALLED = True
+            return
+
+        def _tracked_load_lora(self, model, clip, lora_name, strength_model, strength_clip):
+            result = orig_load_lora(self, model, clip, lora_name, strength_model, strength_clip)
+            try:
+                if (
+                    isinstance(result, tuple)
+                    and result
+                    and result[0] is not None
+                    and float(strength_model) != 0.0
+                    and _is_minimax_h3_model(result[0])
+                ):
+                    lora_path = folder_paths.get_full_path("loras", lora_name)
+                    if lora_path and os.path.isfile(lora_path):
+                        record_tela_lora(model, result[0], lora_path, float(strength_model), mode="auto")
+            except Exception as exc:
+                logging.debug("[TimelineDirector Tela] built-in LoRA tracking skipped: %s", exc)
+            return result
+
+        _tracked_load_lora._timeline_director_tela_wrapped = True  # type: ignore[attr-defined]
+        comfy_nodes.LoraLoader.load_lora = _tracked_load_lora
+        _BUILTIN_LORA_TRACKER_INSTALLED = True
+    except Exception as exc:
+        logging.debug("[TimelineDirector Tela] could not attach built-in LoRA tracker: %s", exc)
 
 
 def tela_disabled() -> bool:
@@ -220,7 +395,7 @@ def find_director_library() -> Path | None:
 class DirectorEngine:
     """One synchronous engine per execution. The caller owns its returned tensors."""
 
-    def __init__(self, library: str | Path, options: dict[str, Any]):
+    def __init__(self, library: str | Path, options: dict[str, Any] | list[tuple[str, Any]]):
         lib_path = Path(library).resolve()
         _register_runtime_dll_dirs(lib_path)
         dll = ct.CDLL(str(lib_path))
@@ -241,7 +416,8 @@ class DirectorEngine:
             dll.h3_free_vram.argtypes = [ct.c_void_p]
         if dll.h3_inputs_bytes() != ct.sizeof(_Inputs) or dll.h3_outputs_bytes() != ct.sizeof(_Outputs):
             raise RuntimeError("Incompatible Tela H3 ABI")
-        encoded = [_encode_option(k, v) for k, v in options.items()]
+        items = options.items() if isinstance(options, dict) else options
+        encoded = [_encode_option(k, v) for k, v in items]
         self.dll = dll
         self.handle = dll.h3_open((ct.c_char_p * len(encoded))(*encoded), len(encoded))
         if not self.handle:
@@ -342,19 +518,15 @@ def check_tela_eligibility(
     if abs(float(cfg) - 1.0) > 1e-6:
         return None, None, f"cfg={cfg} != 1.0"
 
-    inner = getattr(model, "model", None)
-    model_type = str(getattr(getattr(inner, "model_type", None), "name", ""))
-    if inner is None or (inner.__class__.__name__ != "MiniMaxH3" and model_type != "FLOW_AV"):
+    if not _is_minimax_h3_model(model):
         return None, None, "model is not MiniMaxH3"
 
     checkpoint = _extract_checkpoint_path(model)
     if checkpoint is None:
         return None, None, "model has no local .safetensors checkpoint path"
 
-    if getattr(model, "patches", None):
-        return None, None, "model has active weight patches (e.g. LoRA)"
-    if getattr(model, "object_patches", None):
-        return None, None, "model has active object patches"
+    if extract_tela_loras(model) is None:
+        return None, None, "model has untracked weight or object patches"
 
     options = getattr(model, "model_options", None) or {}
     for unsupported in (
@@ -408,13 +580,11 @@ def can_use_tela_single_stage(model: Any, sampler: Any, sigmas: Any) -> bool:
     """Fast pre-check during graph expansion (before conditioning is encoded)."""
     if tela_disabled() or find_director_library() is None:
         return False
-    inner = getattr(model, "model", None)
-    model_type = str(getattr(getattr(inner, "model_type", None), "name", ""))
-    if inner is None or (inner.__class__.__name__ != "MiniMaxH3" and model_type != "FLOW_AV"):
+    if not _is_minimax_h3_model(model):
         return False
     if _extract_checkpoint_path(model) is None:
         return False
-    if getattr(model, "patches", None) or getattr(model, "object_patches", None):
+    if extract_tela_loras(model) is None:
         return False
     if _resolve_sampler_name(sampler) is None:
         return False
@@ -763,20 +933,24 @@ def sample_single_stage_tela(
 
     library = find_director_library()
     assert library is not None
+    loras = extract_tela_loras(model)
+    if loras is None:
+        return None
     total_steps = int(sigmas_cpu.numel()) - 1
     callback = latent_preview.prepare_callback(model, total_steps)
     logging.info(
-        "[TimelineDirector Tela] single-stage start: steps=%d latent=%s sampler=%s drift=%s checkpoint=%s",
+        "[TimelineDirector Tela] single-stage start: steps=%d latent=%s sampler=%s drift=%s loras=%d checkpoint=%s",
         total_steps,
         tuple(video_raw.shape),
         sampler_name,
         bool(drift_state is not None),
+        len(loras),
         Path(checkpoint).name,
     )
 
     unload_comfy_vram()
     try:
-        with DirectorEngine(library, {"checkpoint": checkpoint, "preview": "off", "sampler": sampler_name}) as engine:
+        with open_director_engine(library, checkpoint, sampler_name, loras) as engine:
             video_np, audio_np, _, _ = run_packed_request(engine, request, tag="single")
     except comfy.model_management.InterruptProcessingException:
         raise
@@ -804,3 +978,59 @@ def sample_single_stage_tela(
     )
     logging.info("[TimelineDirector Tela] single-stage complete")
     return result
+
+
+class MiniMaxH3LoraLoader:
+    """Load a MiniMax H3 LoRA onto a MODEL with transparent Tela passthrough and native fallback."""
+
+    def __init__(self) -> None:
+        self._loaded_lora: tuple[str, dict[str, Any]] | None = None
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        import folder_paths
+
+        return {
+            "required": {
+                "model": ("MODEL",),
+                "lora_name": (["none", *folder_paths.get_filename_list("loras")], {"default": "none"}),
+                "strength_model": ("FLOAT", {"default": 1.0, "min": -10.0, "max": 10.0, "step": 0.05}),
+                "apply_mode": (
+                    list(_VALID_LORA_MODES),
+                    {
+                        "default": "auto",
+                        "tooltip": "Tela LoRA mode: auto (branch, or fold when required by adapter overrides like Acc-8Step/pi-H3), branch (fast online adapter), fold (merge into weights), or ref (reference tokens only).",
+                    },
+                ),
+            }
+        }
+
+    RETURN_TYPES = ("MODEL",)
+    RETURN_NAMES = ("model",)
+    FUNCTION = "load_lora"
+    CATEGORY = "MiniMax H3"
+    DESCRIPTION = "Load a MiniMax H3 LoRA onto a MODEL with native Tela acceleration passthrough and ComfyUI fallback. Chain multiple nodes to stack LoRAs."
+    SEARCH_ALIASES = ["minimax h3 lora", "h3 lora", "tela lora", "load lora"]
+
+    def load_lora(self, model, lora_name, strength_model, apply_mode="auto"):
+        if lora_name == "none" or float(strength_model) == 0.0:
+            return (model,)
+
+        import comfy.sd
+        import comfy.utils
+        import folder_paths
+
+        lora_path = folder_paths.get_full_path_or_raise("loras", lora_name)
+        lora = None
+        if self._loaded_lora is not None:
+            if self._loaded_lora[0] == lora_path:
+                lora = self._loaded_lora[1]
+            else:
+                self._loaded_lora = None
+        if lora is None:
+            lora = comfy.utils.load_torch_file(lora_path, safe_load=True)
+            self._loaded_lora = (lora_path, lora)
+
+        patched_model, _ = comfy.sd.load_lora_for_models(model, None, lora, float(strength_model), 0.0)
+        record_tela_lora(model, patched_model, lora_path, float(strength_model), mode=str(apply_mode))
+        return (patched_model,)

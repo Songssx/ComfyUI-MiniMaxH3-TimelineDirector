@@ -48,7 +48,10 @@
 
 - **零工作流改动**：用户无需更换节点、重新连线或修改原有示例工作流，原有全功能合一工作流与低内存视频输出工作流均可原样使用。
 - **完整覆盖一采与 SelfLift 二采**：同时支持普通一采与 SelfLift 两阶段采样（例如总 8 步、`6 步低清 + Latent 放大 + 2 步高清`），完整保留分段 Drift-Control 动态前缀遮罩、Soft AV 音频续接以及原音锁定语义。
-- **自动回退**：未检测到带交接接口的 Tela 运行时库，或当前模型挂载了 LoRA / 自定义补丁 / 不支持的采样器时，自动无缝回退到 ComfyUI 原生采样，不影响原有功能。
+- **LoRA 原生透传与专用加载节点**：
+  - 新增 **MiniMax H3 加载 LoRA**（`MiniMaxH3LoraLoader`）节点：支持 `auto`（默认推荐，自动区分纯低秩 LoRA 与 Acc-8Step/pi-H3 加速 LoRA 并在 `branch`/`fold` 间切换）、`branch`（在线旁路）、`fold`（合并权重）、`ref`（仅参考 token）四种 Tela 模式，可串联多个节点叠加多个 LoRA，并同步保留 ComfyUI 原生回退兼容性。
+  - 原有工作流中直接使用的 ComfyUI 内置 **LoraLoader** / **LoraLoaderModelOnly** 也会自动被插件识别并透传给 Tela 加速引擎，无需更换节点即可加速。
+- **自动回退**：未检测到带交接接口的 Tela 运行时库，或当前模型挂载了未知自定义补丁 / 不支持的采样器时，自动无缝回退到 ComfyUI 原生采样，不影响原有功能。
 - **显存规划与安装启用**：
   - **Windows x64 预编译包（推荐，开箱即用）**：从 GitHub Release 下载 [**tela-director-windows-x86_64-cu13.zip**](https://github.com/Songssx/ComfyUI-MiniMaxH3-TimelineDirector/releases/download/tela-runtime-v0.5.18/tela-director-windows-x86_64-cu13.zip)（支持 RTX 30/40/50 系及 A100/H100，`sm_80/86/89/90/120`，适配 PyTorch `cu130` 或 CUDA 13 Toolkit），直接解压到插件根目录 `ComfyUI/custom_nodes/ComfyUI-MiniMaxH3-TimelineDirector/`（使 `tela_runtime/director/h3.dll` 就位），重启 ComfyUI 即自动生效。
   - **自行编译 / Linux**：可基于上游 [sfumato-ai/tela](https://github.com/sfumato-ai/tela) `v0.5.18` 应用本仓库 [tela_handoff.patch](tela_handoff.patch) 编译 `h3.dll` / `libh3.so`，放入 `tela_runtime/director/` 或通过环境变量 `TIMELINE_DIRECTOR_TELA_LIB` 指定完整路径。
@@ -82,7 +85,7 @@
 - **2026-09-15**：合并社区 [PR #9](https://github.com/Songssx/ComfyUI-MiniMaxH3-TimelineDirector/pull/9)，修复 Nodes 2.0 下时间线 DOM 控件宽度同步；感谢 `permissionnine9` 的贡献。
 - **2026-10-08**：合并社区 [PR #17](https://github.com/Songssx/ComfyUI-MiniMaxH3-TimelineDirector/pull/17)（`spill-seg-offload`），加入逐段帧卸载及可选 FP16 合并缓存；感谢 `FangZhangTNS` 的贡献。
 - **2026-10-14**：新增“MiniMax H3 有限分段采样(低内存版本)”与配套示例工作流，逐段解码、编码和清理后再合并视频；同时修复图片/音频删除按钮被拖拽层遮挡的问题。
-- **2026-12-10**：在插件内部透明接入 Tela 加速引擎，支持一采及 SelfLift 6+2 二采、分段 Drift-Control 动态前缀遮罩与原音锁定；保持原有节点与示例工作流完全不变，未启用或遇到不支持配置时自动回退 ComfyUI 原生采样。
+- **2026-12-10**：在插件内部透明接入 Tela 加速引擎，支持一采及 SelfLift 6+2 二采、分段 Drift-Control 动态前缀遮罩、原音锁定以及 LoRA 透传；新增 **MiniMax H3 加载 LoRA** 节点并自动兼容 ComfyUI 内置 LoRA 加载器，未启用或遇到不支持配置时自动回退 ComfyUI 原生采样。
 
 一个为 ComfyUI 原生 **MiniMax H3 Reference to Video** 工作流设计的可视化参考素材时间线。它将参考视频、视频原声、固定 Guide、独立图片和独立音频集中到一个类似剪辑软件的界面中。
 
@@ -118,6 +121,7 @@
 | **MiniMax H3 有限分段采样** | 展开普通无环执行图，完成直接 Latent 续写、时间遮罩、采样、去重和合并。 |
 | **MiniMax H3 有限分段采样(低内存版本)** | 每段单独解码并写入 ComfyUI 临时目录，最终直接合并为 `VIDEO`；不保存 Latent，也不提供片段重跑。 |
 | **MiniMax H3 原生循环分段节点组** | 把分段选择、续接准备、采样和结果合并拆开，可在 ComfyUI `Start Loop / End Loop` 中自由组合一采、二采和自定义处理。 |
+| **MiniMax H3 加载 LoRA** | 为模型加载 MiniMax H3 LoRA（支持 `auto`/`branch`/`fold`/`ref` 模式与多 LoRA 串联），自动透传给 Tela 加速并兼容 ComfyUI 原生回退。 |
 | **MiniMax H3 导出预设** | 连接“素材规划”或“分段规划”，保存纯配置预设，或保存包含引用视频、图片和音频的完整预设文件夹。 |
 | **MiniMax H3 本地预设加载器** | 检索本地预设并连接到素材规划台新增的“导入预设”输入。 |
 | **MiniMax H3 时间线导演台（兼容）** | 保留原先的一体化工作流和旧工作流兼容性。 |

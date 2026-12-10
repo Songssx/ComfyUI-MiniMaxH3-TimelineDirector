@@ -57,7 +57,10 @@ The plugin now natively supports the [Tela](https://github.com/sfumato-ai/tela) 
 
 - **Zero workflow or UI changes**: Keep using the existing nodes, connections, and bundled example workflows unchanged.
 - **Full one-stage & SelfLift two-stage coverage**: Accelerates both one-stage sampling and SelfLift progressive two-stage sampling (e.g. 8 total steps split into `6 low-res + latent lift + 2 high-res`), preserving dynamic per-step Drift-Control prefix masks, Soft AV audio continuation, and locked original audio.
-- **Automatic fallback**: Automatically falls back to native ComfyUI sampling when the patched Tela runtime library is absent or when unsupported options (such as LoRAs, custom patches, or unsupported samplers) are attached.
+- **Native LoRA passthrough & dedicated LoRA node**:
+  - Added **MiniMax H3 Load LoRA** (`MiniMaxH3LoraLoader`) supporting Tela's `auto` (recommended default; uses `branch` and automatically switches to `fold` for adapter-override LoRAs such as Acc-8Step / pi-H3), `branch`, `fold`, and `ref` modes, chainable for multi-LoRA stacking while keeping native ComfyUI fallback intact.
+  - Models patched via ComfyUI's built-in **LoraLoader** / **LoraLoaderModelOnly** are also automatically tracked and forwarded to Tela without requiring workflow edits.
+- **Automatic fallback**: Automatically falls back to native ComfyUI sampling when the patched Tela runtime library is absent or when unsupported options (such as unknown custom patches or unsupported samplers) are attached.
 - **Installation, VRAM budget & controls**:
   - **Windows x64 prebuilt runtime (recommended)**: Download [**tela-director-windows-x86_64-cu13.zip**](https://github.com/Songssx/ComfyUI-MiniMaxH3-TimelineDirector/releases/download/tela-runtime-v0.5.18/tela-director-windows-x86_64-cu13.zip) from GitHub Releases (multi-arch `sm_80/86/89/90/120` covering RTX 30/40/50 series, A100, and H100; requires PyTorch `cu130` or CUDA 13 Toolkit), extract it directly into `ComfyUI/custom_nodes/ComfyUI-MiniMaxH3-TimelineDirector/` so `tela_runtime/director/h3.dll` is present, and restart ComfyUI.
   - **Build from source / Linux**: Build `h3.dll` / `libh3.so` from [sfumato-ai/tela](https://github.com/sfumato-ai/tela) `v0.5.18` with [tela_handoff.patch](tela_handoff.patch), then place it under `tela_runtime/director/` or point `TIMELINE_DIRECTOR_TELA_LIB` to it. Large binaries are hosted on GitHub Releases rather than committed to Git.
@@ -92,7 +95,7 @@ it adds nothing to the plugin clone or installation size.
 - **2026-09-15** — Merged community [PR #9](https://github.com/Songssx/ComfyUI-MiniMaxH3-TimelineDirector/pull/9), fixing Nodes 2.0 DOM-widget width synchronization. Thanks to `permissionnine9`.
 - **2026-10-08** — Merged community [PR #17](https://github.com/Songssx/ComfyUI-MiniMaxH3-TimelineDirector/pull/17) (`spill-seg-offload`), adding per-segment frame eviction and optional FP16 merged-frame storage. Thanks to `FangZhangTNS`.
 - **2026-10-14** — Added **MiniMax H3 Low-Memory Segment Video Sampler** and its example workflow. It decodes, encodes, and releases each segment before encoded-video assembly; uploaded image/audio delete controls now stay clickable above drag surfaces.
-- **2026-12-10** — Integrated internal Tela acceleration transparently for both one-stage and SelfLift two-stage (e.g. 6+2) sampling, including dynamic Drift-Control prefix masks and locked audio, with zero workflow changes and automatic fallback to native ComfyUI sampling.
+- **2026-12-10** — Integrated internal Tela acceleration transparently for both one-stage and SelfLift two-stage (e.g. 6+2) sampling, including dynamic Drift-Control prefix masks, locked audio, and LoRA passthrough (with a new **MiniMax H3 Load LoRA** node plus automatic tracking for built-in ComfyUI LoRA loaders), with zero workflow changes and automatic fallback to native ComfyUI sampling.
 
 An editable reference-media timeline for ComfyUI's native **MiniMax H3 Reference to Video** workflow. It brings reference videos, paired soundtracks, fixed Guides, standalone images, and standalone audio into one compact editing surface.
 
@@ -131,6 +134,7 @@ An editable reference-media timeline for ComfyUI's native **MiniMax H3 Reference
 | **MiniMax H3 Finite Segment Sampling** | Expands an acyclic graph for direct-latent continuation, masking, sampling, deduplication, and assembly. |
 | **MiniMax H3 Low-Memory Segment Video Sampler** | Decodes and encodes one segment at a time in ComfyUI's temporary folder, then joins encoded segments as `VIDEO`; no latent checkpoints or rerun state. |
 | **MiniMax H3 native-loop node set** | Splits segment selection, continuation preparation, sampling, and assembly for free composition inside ComfyUI `Start Loop / End Loop`. |
+| **MiniMax H3 Load LoRA** | Loads a MiniMax H3 LoRA onto `MODEL` (`auto`/`branch`/`fold`/`ref` modes, chainable) with automatic Tela passthrough and ComfyUI fallback. |
 | **MiniMax H3 Preset Export** | Connects to Material Plan or Segment Plan and saves configuration-only or complete media-bearing preset folders. |
 | **MiniMax H3 Local Preset Loader** | Finds local presets and feeds the Material Planner's new Import Preset input. |
 | **MiniMax H3 Timeline Director (Compatibility)** | Preserves the original all-in-one workflow and older saved workflows. |

@@ -566,6 +566,7 @@ def progressive_sample(model, positive, negative, vae, latent_image, sampler, si
 
     use_tela = False
     tela_ck_low = tela_ck_high = tela_sampler = None
+    tela_loras_low = tela_loras_high = ()
     tela_lib = None
     if _tela_handoff is not None and video and b == 1 and c == 24 and len(audio_streams) <= 1 and h % 2 == 0 and w % 2 == 0 and H % 2 == 0 and W % 2 == 0:
         ck_low, samp_low, reason_low = _tela_handoff.check_tela_eligibility(
@@ -576,9 +577,12 @@ def progressive_sample(model, positive, negative, vae, latent_image, sampler, si
         )
         if ck_low is not None and ck_high is not None and samp_low == samp_high:
             tela_lib = _tela_handoff.find_director_library()
-            if tela_lib is not None:
+            loras_low = _tela_handoff.extract_tela_loras(model)
+            loras_high = _tela_handoff.extract_tela_loras(hires_base)
+            if tela_lib is not None and loras_low is not None and loras_high is not None:
                 use_tela = True
                 tela_ck_low, tela_ck_high, tela_sampler = ck_low, ck_high, samp_low
+                tela_loras_low, tela_loras_high = loras_low, loras_high
         else:
             logging.info(
                 "[TimelineDirector Tela] two-stage fallback to ComfyUI (low=%s, high=%s)",
@@ -628,14 +632,14 @@ def progressive_sample(model, positive, negative, vae, latent_image, sampler, si
                 drift_state=(low_drift_state if drift_continuation else None),
             )
             logging.info(
-                "[TimelineDirector Tela] two-stage low-res start: steps=%d/%d latent=%s drift=%s checkpoint=%s",
+                "[TimelineDirector Tela] two-stage low-res start: steps=%d/%d latent=%s drift=%s loras=%d checkpoint=%s",
                 transition_step, total_steps, tuple(low_anchor.shape),
-                bool(drift_continuation), os.path.basename(tela_ck_low),
+                bool(drift_continuation), len(tela_loras_low), os.path.basename(tela_ck_low),
             )
             _tela_handoff.unload_comfy_vram()
             try:
-                tela_engine = _tela_handoff.DirectorEngine(
-                    tela_lib, {"checkpoint": tela_ck_low, "preview": "off", "sampler": tela_sampler},
+                tela_engine = _tela_handoff.open_director_engine(
+                    tela_lib, tela_ck_low, tela_sampler, tela_loras_low,
                 )
                 _, _, boundary_state_np, boundary_x0_np = _tela_handoff.run_packed_request(
                     tela_engine, req_low, tag="selflift-low",
@@ -704,7 +708,7 @@ def progressive_sample(model, positive, negative, vae, latent_image, sampler, si
         need_pix = rho > 0.0 and w_max > 0.0
         need_lat = not (rho >= 1.0 and w_min >= 1.0 and w_max >= 1.0)
         if tela_engine is not None:
-            if tela_ck_high != tela_ck_low:
+            if (tela_ck_high, tela_loras_high) != (tela_ck_low, tela_loras_low):
                 tela_engine.close()
                 tela_engine = None
             elif need_pix:
@@ -831,15 +835,15 @@ def progressive_sample(model, positive, negative, vae, latent_image, sampler, si
                 drift_state=(high_drift_state if drift_continuation else None),
             )
             logging.info(
-                "[TimelineDirector Tela] two-stage high-res start: steps=%d/%d latent=%s drift=%s checkpoint=%s",
+                "[TimelineDirector Tela] two-stage high-res start: steps=%d/%d latent=%s drift=%s loras=%d checkpoint=%s",
                 total_steps - transition_step, total_steps, (b, c, t, H, W),
-                bool(drift_continuation), os.path.basename(tela_ck_high),
+                bool(drift_continuation), len(tela_loras_high), os.path.basename(tela_ck_high),
             )
             _tela_handoff.unload_comfy_vram()
             try:
                 if tela_engine is None:
-                    tela_engine = _tela_handoff.DirectorEngine(
-                        tela_lib, {"checkpoint": tela_ck_high, "preview": "off", "sampler": tela_sampler},
+                    tela_engine = _tela_handoff.open_director_engine(
+                        tela_lib, tela_ck_high, tela_sampler, tela_loras_high,
                     )
                 video_np, audio_np, _, _ = _tela_handoff.run_packed_request(
                     tela_engine, req_high, tag="selflift-high",

@@ -25,7 +25,10 @@ from .minimax_h3_finite_segments import (
     MiniMaxH3SilentAudioMaster,
 )
 from .selflift_runtime import SelfLiftH3Sampler
+from .tela_handoff import MiniMaxH3LoraLoader, install_builtin_lora_tracker
 from .preset_nodes import MiniMaxH3PresetExporter, MiniMaxH3PresetLoader
+
+install_builtin_lora_tracker()
 from .segment_video_sampler import (
     MiniMaxH3FiniteSegmentVideoSampler,
     MiniMaxH3SegmentVideoArchive,
@@ -54,6 +57,7 @@ NODE_CLASS_MAPPINGS = {
     "MiniMaxH3LockedAudioMaster": MiniMaxH3LockedAudioMaster,
     "MiniMaxH3SilentAudioMaster": MiniMaxH3SilentAudioMaster,
     "MiniMaxH3InternalSampler": MiniMaxH3InternalSampler,
+    "MiniMaxH3LoraLoader": MiniMaxH3LoraLoader,
     "MiniMaxH3TimelineSelfLiftSampler": SelfLiftH3Sampler,
     "MiniMaxH3PresetLoader": MiniMaxH3PresetLoader,
     "MiniMaxH3PresetExporter": MiniMaxH3PresetExporter,
@@ -84,6 +88,7 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "MiniMaxH3LockedAudioMaster": "MiniMax H3 Locked Audio Master (Internal)",
     "MiniMaxH3SilentAudioMaster": "MiniMax H3 Silent Audio Master (Internal)",
     "MiniMaxH3InternalSampler": "MiniMax H3 Internal Sampler",
+    "MiniMaxH3LoraLoader": "MiniMax H3 Load LoRA",
     "MiniMaxH3TimelineSelfLiftSampler": "MiniMax H3 Two-Stage Sampler",
     "MiniMaxH3PresetLoader": "MiniMax H3 Local Preset Loader",
     "MiniMaxH3PresetExporter": "MiniMax H3 Preset Export",
