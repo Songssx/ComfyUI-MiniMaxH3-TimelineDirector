@@ -67,6 +67,22 @@ The plugin now natively supports the [Tela](https://github.com/sfumato-ai/tela) 
   - Automatically plans resident DiT blocks and streaming from live available VRAM; set `TELA_VRAM_BUDGET` (e.g. `16gb`, `12gb`) before starting ComfyUI to cap VRAM usage explicitly.
   - Set `TIMELINE_DIRECTOR_DISABLE_TELA=1` to force native ComfyUI sampling for A/B comparison.
 
+### Tela Compatibility Notes & Gotchas
+
+If any condition below is not met, the plugin **silently falls back to native ComfyUI sampling** (no crash, but without Tela acceleration):
+
+- **Checkpoint quantization format (most common gotcha)**: Tela supports **`int8` (including `int8_convrot`), `bf16`, `w4a4`/`w4a8` (INT4), and `nvfp4`** `.safetensors` DiT checkpoints — it does **not** support **`fp8_scaled` (`F8_E4M3`)**.
+  - Selecting an `*_fp8_scaled.safetensors` checkpoint logs `has dtype F8_E4M3, expected I8` and falls back to ComfyUI. Switch to a similarly sized `*_int8_convrot.safetensors` checkpoint (e.g. `minimax_h3_ref2va_pruned_int8_convrot.safetensors`).
+- **LoRA loaders & tensor-key limits**:
+  - Use **MiniMax H3 Load LoRA** (default `apply_mode=auto`) or ComfyUI's built-in **LoraLoader / LoraLoaderModelOnly**. Third-party LoRA loaders or other untracked model patches trigger safe native fallback.
+  - A small number of community pruned LoRAs containing non-linear keys (such as `.bias.lora_down` or `adaln_proj.linear`) are rejected by Tela (`names no linear of the model`) and automatically fall back to ComfyUI; standard MiniMax H3 LoRAs run natively on Tela.
+- **Sampler & conditioning requirements**:
+  - Supported samplers: **`euler`** (`s_churn=0`), **`dpmpp_2m`**, and **`res_multistep`** (`eta=0`). Requires **`cfg = 1.0`**, `highres_tiling` off, and a single positive conditioning entry without area masks or hooks.
+- **CUDA & GPU architecture**:
+  - The prebuilt Windows `h3.dll` targets **`sm_80/86/89/90/120`** (RTX 30/40/50 series, A100, H100) and requires **PyTorch `cu130`** or a local **CUDA 13 Toolkit**.
+- **How to verify Tela actually ran**:
+  - Check the ComfyUI console log for `[TimelineDirector Tela] two-stage low-res complete` / `two-stage high-res complete` or `single-stage complete` (without `fallback to ComfyUI`). Whenever fallback occurs, the reason is printed directly inside `fallback to ComfyUI (...)`.
+
 ### Two directly generated, approximately one-minute examples
 
 Both videos were produced in one plugin execution and are `52.625 seconds / 1263 frames / 24fps`.

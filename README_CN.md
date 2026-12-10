@@ -58,6 +58,22 @@
   - 默认自动根据当前剩余显存规划常驻 DiT block 数量与流式换页；如需手动设定显存上限，可在启动 ComfyUI 前设置 `TELA_VRAM_BUDGET`（例如 `16gb`、`12gb`）。
   - 如需临时关闭 Tela 做原生对比，可设置 `TIMELINE_DIRECTOR_DISABLE_TELA=1`。
 
+### Tela 避坑与生效检查（必看）
+
+以下任意一项不满足时，插件都会**自动静默回退到 ComfyUI 原生采样**（不会报错中断，但吃不到 Tela 加速）：
+
+- **底模格式（最常见坑点）**：Tela 仅支持 **`int8`（含 `int8_convrot`）、`bf16`、`w4a4`/`w4a8`（INT4）、`nvfp4`** 格式的 `.safetensors` 底模，**不支持 `fp8_scaled`（`F8_E4M3`）**。
+  - 若底模选了 `*_fp8_scaled.safetensors`，日志会提示 `has dtype F8_E4M3, expected I8` 并回退原生采样；请直接改用同体积的 `*_int8_convrot.safetensors`（如 `minimax_h3_ref2va_pruned_int8_convrot.safetensors`）。
+- **LoRA 加载器与权重键限制**：
+  - 请使用本插件的 **MiniMax H3 加载 LoRA**（默认 `apply_mode=auto`）或 ComfyUI 内置的 **LoraLoader / LoraLoaderModelOnly**；使用第三方 LoRA 加载器（如 Power Lora Loader 等未追踪补丁）或其他会改动模型权重的插件补丁时，会自动回退原生采样。
+  - 少数包含非 linear 权重键（例如 `.bias.lora_down`、`adaln_proj.linear`）的社区裁剪 LoRA 暂不被 Tela 底层支持，日志会提示 `names no linear of the model` 并自动回退原生采样；绝大多数标准 MiniMax H3 LoRA（如 `pika_h3_flex_turbo_8step`、`dmad_minimax_h3_4step`、`open_h3_regenerate_2k`、`singularity` 等）均可直接走 Tela 加速。
+- **采样器与参数限制**：
+  - 当前 Tela 桥接仅支持 **`euler`**（`s_churn=0`）、**`dpmpp_2m`**、**`res_multistep`**（`eta=0`），且要求 **`cfg = 1.0`**、未开启 `highres_tiling`、正向条件为单条且不含区域遮罩/Hook。
+- **运行环境与显卡架构**：
+  - 预编译 Windows `h3.dll` 支持 **RTX 30 / 40 / 50 系及 A100 / H100**（`sm_80/86/89/90/120`），需要 **PyTorch `cu130`** 或本机已安装 **CUDA 13 Toolkit**；若仍在使用旧版 CUDA 12 环境，需升级 PyTorch 至 `cu130` 或自行编译。
+- **如何确认 Tela 真正生效**：
+  - 观察 ComfyUI 控制台日志：看到 `[TimelineDirector Tela] two-stage low-res complete` / `two-stage high-res complete` 或 `single-stage complete`（且中间没有出现 `fallback to ComfyUI`）即表示已全程走 Tela 加速；如果出现 `fallback to ComfyUI (...)`，括号内的原因就是触发回退的具体项。
+
 ### 约一分钟直接生成案例
 
 下面两段均为插件一次执行直接生成的 `52.625 秒 / 1263 帧 / 24fps` 成片。点击缩略图播放或下载原始 MP4；
