@@ -1,9 +1,10 @@
 """Internal Tela H3 acceleration bridge for Timeline Director sampling.
 
-Provides ctypes bindings for the patched Tela ``h3.dll`` (supporting stage
-boundary handoff and dynamic Drift-Control prefix masks), eligibility checks
-for ComfyUI MiniMax H3 models, packed request construction, and VRAM-safe
-single-stage / two-stage execution with transparent fallback.
+Provides ctypes bindings for the patched Tela shared library (``tela.dll`` /
+``libtela.so``, with backward compatibility for legacy ``h3.dll`` / ``libh3.so``)
+supporting stage boundary handoff and dynamic Drift-Control prefix masks,
+eligibility checks for ComfyUI MiniMax H3 models, packed request construction,
+and VRAM-safe single-stage / two-stage execution with transparent fallback.
 """
 
 from __future__ import annotations
@@ -174,16 +175,24 @@ def _encode_native_path(path: str | Path) -> bytes:
     raise RuntimeError(f"Path cannot be represented in Windows ANSI code page for Tela: {text}")
 
 
-def _encode_option(key: str, value: Any) -> bytes:
+def _encode_path(path: str | Path, *, utf8: bool = True) -> bytes:
+    """Encode a filesystem path for Tela (UTF-8 for tela_* v0.5.20+, MBCS for legacy h3_*)."""
+    text = str(path)
+    if utf8:
+        return text.encode("utf-8")
+    return _encode_native_path(text)
+
+
+def _encode_option(key: str, value: Any, *, utf8_paths: bool = True) -> bytes:
     if key == "lora":
         if isinstance(value, tuple) and len(value) == 3:
             lora_path, strength, mode = value
-            return b"lora=" + _encode_native_path(lora_path) + f":{float(strength):g}:{mode}".encode("ascii")
+            return b"lora=" + _encode_path(lora_path, utf8=utf8_paths) + f":{float(strength):g}:{mode}".encode("ascii")
         if str(value) == "none":
             return b"lora=none"
-        return b"lora=" + _encode_native_path(value)
+        return b"lora=" + _encode_path(value, utf8=utf8_paths)
     if key in ("checkpoint", "dwd_adapter", "text_encoder", "video_vae", "audio_vae"):
-        return key.encode("ascii") + b"=" + _encode_native_path(value)
+        return key.encode("ascii") + b"=" + _encode_path(value, utf8=utf8_paths)
     return f"{key}={value}".encode("utf-8")
 
 
@@ -355,8 +364,16 @@ def tela_disabled() -> bool:
     return os.environ.get("TIMELINE_DIRECTOR_DISABLE_TELA", "0").strip().lower() in ("1", "true", "yes", "on")
 
 
+def _detect_api_prefix(dll: Any) -> str | None:
+    if hasattr(dll, "tela_director_get_handoff") and hasattr(dll, "tela_open"):
+        return "tela"
+    if hasattr(dll, "h3_director_get_handoff") and hasattr(dll, "h3_open"):
+        return "h3"
+    return None
+
+
 def find_director_library() -> Path | None:
-    """Locate a Tela shared library exporting ``h3_director_get_handoff``."""
+    """Locate a Tela shared library exporting ``tela_director_get_handoff`` (or legacy ``h3_director_get_handoff``)."""
     global _RESOLVED_LIB_CACHE
     if tela_disabled():
         return None
@@ -366,15 +383,13 @@ def find_director_library() -> Path | None:
         if cached is None or cached.is_file():
             return cached
 
-    lib_name = "h3.dll" if os.name == "nt" else "libh3.so"
+    lib_names = ("tela.dll", "h3.dll") if os.name == "nt" else ("libtela.so", "libh3.so")
     candidates: list[Path] = []
     if env_override:
         candidates.append(Path(env_override))
-    candidates.extend([
-        _RUNTIME_ROOT / "director" / lib_name,
-        _RUNTIME_ROOT / "build-local" / lib_name,
-        _RUNTIME_ROOT / "bin" / lib_name,
-    ])
+    for sub in ("director", "build-local", "bin"):
+        for lib_name in lib_names:
+            candidates.append(_RUNTIME_ROOT / sub / lib_name)
     found: Path | None = None
     for cand in candidates:
         if not cand.is_file():
@@ -382,7 +397,7 @@ def find_director_library() -> Path | None:
         _register_runtime_dll_dirs(cand)
         try:
             dll = ct.CDLL(str(cand.resolve()))
-            if hasattr(dll, "h3_director_get_handoff") and hasattr(dll, "h3_open"):
+            if _detect_api_prefix(dll) is not None:
                 found = cand.resolve()
                 break
         except OSError as exc:
@@ -399,30 +414,43 @@ class DirectorEngine:
         lib_path = Path(library).resolve()
         _register_runtime_dll_dirs(lib_path)
         dll = ct.CDLL(str(lib_path))
+        prefix = _detect_api_prefix(dll)
+        if prefix is None:
+            raise RuntimeError(f"Tela library does not export director handoff API: {lib_path}")
+        self.api_prefix = prefix
+        self.utf8_paths = prefix == "tela"
         signatures = {
-            "h3_open": (ct.c_void_p, [ct.POINTER(ct.c_char_p), ct.c_int]),
-            "h3_close": (None, [ct.c_void_p]),
-            "h3_error": (ct.c_char_p, [ct.c_void_p]),
-            "h3_render": (ct.c_int, [ct.c_void_p, ct.POINTER(_Inputs), ct.POINTER(_Outputs)]),
-            "h3_director_get_handoff": (ct.c_int, [ct.c_void_p, ct.POINTER(_Handoff)]),
-            "h3_inputs_bytes": (ct.c_size_t, []),
-            "h3_outputs_bytes": (ct.c_size_t, []),
+            f"{prefix}_open": (ct.c_void_p, [ct.POINTER(ct.c_char_p), ct.c_int]),
+            f"{prefix}_close": (None, [ct.c_void_p]),
+            f"{prefix}_error": (ct.c_char_p, [ct.c_void_p]),
+            f"{prefix}_render": (ct.c_int, [ct.c_void_p, ct.POINTER(_Inputs), ct.POINTER(_Outputs)]),
+            f"{prefix}_director_get_handoff": (ct.c_int, [ct.c_void_p, ct.POINTER(_Handoff)]),
+            f"{prefix}_inputs_bytes": (ct.c_size_t, []),
+            f"{prefix}_outputs_bytes": (ct.c_size_t, []),
         }
         for name, (result, args) in signatures.items():
             function = getattr(dll, name)
             function.restype, function.argtypes = result, args
-        if hasattr(dll, "h3_free_vram"):
-            dll.h3_free_vram.restype = ct.c_int
-            dll.h3_free_vram.argtypes = [ct.c_void_p]
-        if dll.h3_inputs_bytes() != ct.sizeof(_Inputs) or dll.h3_outputs_bytes() != ct.sizeof(_Outputs):
-            raise RuntimeError("Incompatible Tela H3 ABI")
+        self._fn_open = getattr(dll, f"{prefix}_open")
+        self._fn_close = getattr(dll, f"{prefix}_close")
+        self._fn_error = getattr(dll, f"{prefix}_error")
+        self._fn_render = getattr(dll, f"{prefix}_render")
+        self._fn_handoff = getattr(dll, f"{prefix}_director_get_handoff")
+        self._fn_inputs_bytes = getattr(dll, f"{prefix}_inputs_bytes")
+        self._fn_outputs_bytes = getattr(dll, f"{prefix}_outputs_bytes")
+        self._fn_free_vram = getattr(dll, f"{prefix}_free_vram", None)
+        if self._fn_free_vram is not None:
+            self._fn_free_vram.restype = ct.c_int
+            self._fn_free_vram.argtypes = [ct.c_void_p]
+        if self._fn_inputs_bytes() != ct.sizeof(_Inputs) or self._fn_outputs_bytes() != ct.sizeof(_Outputs):
+            raise RuntimeError("Incompatible Tela ABI")
         items = options.items() if isinstance(options, dict) else options
-        encoded = [_encode_option(k, v) for k, v in items]
+        encoded = [_encode_option(k, v, utf8_paths=self.utf8_paths) for k, v in items]
         self.dll = dll
-        self.handle = dll.h3_open((ct.c_char_p * len(encoded))(*encoded), len(encoded))
+        self.handle = self._fn_open((ct.c_char_p * len(encoded))(*encoded), len(encoded))
         if not self.handle:
-            err = dll.h3_error(None)
-            raise RuntimeError(err.decode("utf-8", "replace") if err else "Tela h3_open failed")
+            err = self._fn_error(None)
+            raise RuntimeError(err.decode("utf-8", "replace") if err else f"Tela {prefix}_open failed")
 
     def __enter__(self) -> DirectorEngine:
         return self
@@ -431,24 +459,24 @@ class DirectorEngine:
         self.close()
 
     def free_vram(self) -> None:
-        if self.handle and hasattr(self.dll, "h3_free_vram"):
-            self.dll.h3_free_vram(self.handle)
+        if self.handle and self._fn_free_vram is not None:
+            self._fn_free_vram(self.handle)
 
     def close(self) -> None:
         if self.handle:
-            self.dll.h3_close(self.handle)
+            self._fn_close(self.handle)
             self.handle = None
 
     def render(self, request: str | Path) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         if not self.handle:
             raise RuntimeError("Tela engine has been closed")
-        inputs = _Inputs(request=_encode_native_path(request))
+        inputs = _Inputs(request=_encode_path(request, utf8=self.utf8_paths))
         outputs = _Outputs()
         handoff = _Handoff()
-        if self.dll.h3_render(self.handle, ct.byref(inputs), ct.byref(outputs)):
-            err = self.dll.h3_error(self.handle)
-            raise RuntimeError(err.decode("utf-8", "replace") if err else "Tela h3_render failed")
-        if self.dll.h3_director_get_handoff(self.handle, ct.byref(handoff)):
+        if self._fn_render(self.handle, ct.byref(inputs), ct.byref(outputs)):
+            err = self._fn_error(self.handle)
+            raise RuntimeError(err.decode("utf-8", "replace") if err else f"Tela {self.api_prefix}_render failed")
+        if self._fn_handoff(self.handle, ct.byref(handoff)):
             raise RuntimeError("Tela could not read the stage boundary")
         return (
             _copy(outputs.video, outputs.video_size),
@@ -477,6 +505,11 @@ def _resolve_sampler_name(sampler: Any) -> str | None:
         if float(extra.get("eta", 0.0)) != 0.0:
             return None
         return "res_multistep"
+    sample_res_2s = getattr(comfy.k_diffusion.sampling, "sample_res_2s", None)
+    if (sample_res_2s is not None and fn is sample_res_2s) or getattr(fn, "__name__", "") == "sample_res_2s":
+        if float(extra.get("eta", 0.0)) != 0.0:
+            return None
+        return "res_2s"
     return None
 
 

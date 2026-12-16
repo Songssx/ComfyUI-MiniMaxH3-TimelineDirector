@@ -52,9 +52,9 @@
   - 新增 **MiniMax H3 加载 LoRA**（`MiniMaxH3LoraLoader`）节点：支持 `auto`（默认推荐，自动区分纯低秩 LoRA 与 Acc-8Step/pi-H3 加速 LoRA 并在 `branch`/`fold` 间切换）、`branch`（在线旁路）、`fold`（合并权重）、`ref`（仅参考 token）四种 Tela 模式，可串联多个节点叠加多个 LoRA，并同步保留 ComfyUI 原生回退兼容性。
   - 原有工作流中直接使用的 ComfyUI 内置 **LoraLoader** / **LoraLoaderModelOnly** 也会自动被插件识别并透传给 Tela 加速引擎，无需更换节点即可加速。
 - **自动回退**：未检测到带交接接口的 Tela 运行时库，或当前模型挂载了未知自定义补丁 / 不支持的采样器时，自动无缝回退到 ComfyUI 原生采样，不影响原有功能。
-- **显存规划与安装启用**：
-  - **Windows x64 预编译包（推荐，开箱即用）**：从 GitHub Release 下载 [**tela-director-windows-x86_64-cu13.zip**](https://github.com/Songssx/ComfyUI-MiniMaxH3-TimelineDirector/releases/download/tela-runtime-v0.5.18/tela-director-windows-x86_64-cu13.zip)（支持 RTX 30/40/50 系及 A100/H100，`sm_80/86/89/90/120`，适配 PyTorch `cu130` 或 CUDA 13 Toolkit），直接解压到插件根目录 `ComfyUI/custom_nodes/ComfyUI-MiniMaxH3-TimelineDirector/`（使 `tela_runtime/director/h3.dll` 就位），重启 ComfyUI 即自动生效。
-  - **自行编译 / Linux**：可基于上游 [sfumato-ai/tela](https://github.com/sfumato-ai/tela) `v0.5.18` 应用本仓库 [tela_handoff.patch](tela_handoff.patch) 编译 `h3.dll` / `libh3.so`，放入 `tela_runtime/director/` 或通过环境变量 `TIMELINE_DIRECTOR_TELA_LIB` 指定完整路径。
+- **显存规划与安装启用（已适配 Tela `v0.5.22`）**：
+  - **Windows x64 预编译包（推荐，开箱即用）**：从 GitHub Release 下载 [**tela-director-windows-x86_64-cu13.zip**](https://github.com/Songssx/ComfyUI-MiniMaxH3-TimelineDirector/releases/download/tela-runtime-v0.5.22/tela-director-windows-x86_64-cu13.zip)（基于 Tela `v0.5.22`，支持 RTX 30/40/50 系及 A100/H100，`sm_80/86/89/90/120`，适配 PyTorch `cu130` 或 CUDA 13 Toolkit；启用 CUDA Graph、PDL、Windows WDDM 显存保护与未裁剪 Comfy-Org 底模支持），直接解压到插件根目录 `ComfyUI/custom_nodes/ComfyUI-MiniMaxH3-TimelineDirector/`（使 `tela_runtime/director/tela.dll` 就位；同时向后兼容旧版 `h3.dll`），重启 ComfyUI 即自动生效。
+  - **自行编译 / Linux**：可基于上游 [sfumato-ai/tela](https://github.com/sfumato-ai/tela) `v0.5.22` 应用本仓库 [tela_handoff.patch](tela_handoff.patch) 编译 `tela.dll` / `libtela.so`，放入 `tela_runtime/director/` 或通过环境变量 `TIMELINE_DIRECTOR_TELA_LIB` 指定完整路径。
   - 默认自动根据当前剩余显存规划常驻 DiT block 数量与流式换页；如需手动设定显存上限，可在启动 ComfyUI 前设置 `TELA_VRAM_BUDGET`（例如 `16gb`、`12gb`）。
   - 如需临时关闭 Tela 做原生对比，可设置 `TIMELINE_DIRECTOR_DISABLE_TELA=1`。
 
@@ -62,15 +62,15 @@
 
 以下任意一项不满足时，插件都会**自动静默回退到 ComfyUI 原生采样**（不会报错中断，但吃不到 Tela 加速）：
 
-- **底模格式（最常见坑点）**：Tela 仅支持 **`int8`（含 `int8_convrot`）、`bf16`、`w4a4`/`w4a8`（INT4）、`nvfp4`** 格式的 `.safetensors` 底模，**不支持 `fp8_scaled`（`F8_E4M3`）**。
+- **底模格式（最常见坑点）**：Tela `v0.5.22` 支持 **`int8`（含 `int8_convrot`）、`bf16`、`w4a4`/`w4a8`（INT4）、`nvfp4`** 格式的 `.safetensors` 底模（包括未裁剪的 Comfy-Org 官方底模），**不支持 `fp8_scaled`（`F8_E4M3`）**。
   - 若底模选了 `*_fp8_scaled.safetensors`，日志会提示 `has dtype F8_E4M3, expected I8` 并回退原生采样；请直接改用同体积的 `*_int8_convrot.safetensors`（如 `minimax_h3_ref2va_pruned_int8_convrot.safetensors`）。
 - **LoRA 加载器与权重键限制**：
   - 请使用本插件的 **MiniMax H3 加载 LoRA**（默认 `apply_mode=auto`）或 ComfyUI 内置的 **LoraLoader / LoraLoaderModelOnly**；使用第三方 LoRA 加载器（如 Power Lora Loader 等未追踪补丁）或其他会改动模型权重的插件补丁时，会自动回退原生采样。
-  - 少数包含非 linear 权重键（例如 `.bias.lora_down`、`adaln_proj.linear`）的社区裁剪 LoRA 暂不被 Tela 底层支持，日志会提示 `names no linear of the model` 并自动回退原生采样；绝大多数标准 MiniMax H3 LoRA（如 `pika_h3_flex_turbo_8step`、`dmad_minimax_h3_4step`、`open_h3_regenerate_2k`、`singularity` 等）均可直接走 Tela 加速。
+  - 少数与目标 linear 维度不匹配或含非标准键的社区裁剪 LoRA 暂不被 Tela 底层支持，会自动无缝回退原生采样；绝大多数标准 MiniMax H3 LoRA（如 `pika_h3_flex_turbo_8step`、`dmad_minimax_h3_4step`、`open_h3_regenerate_2k`、`singularity` 等）均可直接走 Tela 加速。
 - **采样器与参数限制**：
-  - 当前 Tela 桥接仅支持 **`euler`**（`s_churn=0`）、**`dpmpp_2m`**、**`res_multistep`**（`eta=0`），且要求 **`cfg = 1.0`**、未开启 `highres_tiling`、正向条件为单条且不含区域遮罩/Hook。
+  - 当前 Tela 桥接支持 **`euler`**（`s_churn=0`）、**`dpmpp_2m`**、**`res_multistep`**（`eta=0`）、**`res_2s`**（`eta=0`），且要求 **`cfg = 1.0`**、未开启 `highres_tiling`、正向条件为单条且不含区域遮罩/Hook。
 - **运行环境与显卡架构**：
-  - 预编译 Windows `h3.dll` 支持 **RTX 30 / 40 / 50 系及 A100 / H100**（`sm_80/86/89/90/120`），需要 **PyTorch `cu130`** 或本机已安装 **CUDA 13 Toolkit**；若仍在使用旧版 CUDA 12 环境，需升级 PyTorch 至 `cu130` 或自行编译。
+  - 预编译 Windows `tela.dll` 支持 **RTX 30 / 40 / 50 系及 A100 / H100**（`sm_80/86/89/90/120`），需要 **PyTorch `cu130`** 或本机已安装 **CUDA 13 Toolkit**；若仍在使用旧版 CUDA 12 环境，需升级 PyTorch 至 `cu130` 或自行编译。
 - **如何确认 Tela 真正生效**：
   - 观察 ComfyUI 控制台日志：看到 `[TimelineDirector Tela] two-stage low-res complete` / `two-stage high-res complete` 或 `single-stage complete`（且中间没有出现 `fallback to ComfyUI`）即表示已全程走 Tela 加速；如果出现 `fallback to ComfyUI (...)`，括号内的原因就是触发回退的具体项。
 
@@ -101,6 +101,7 @@
 - **2026-09-15**：合并社区 [PR #9](https://github.com/Songssx/ComfyUI-MiniMaxH3-TimelineDirector/pull/9)，修复 Nodes 2.0 下时间线 DOM 控件宽度同步；感谢 `permissionnine9` 的贡献。
 - **2026-10-08**：合并社区 [PR #17](https://github.com/Songssx/ComfyUI-MiniMaxH3-TimelineDirector/pull/17)（`spill-seg-offload`），加入逐段帧卸载及可选 FP16 合并缓存；感谢 `FangZhangTNS` 的贡献。
 - **2026-10-14**：新增“MiniMax H3 有限分段采样(低内存版本)”与配套示例工作流，逐段解码、编码和清理后再合并视频；同时修复图片/音频删除按钮被拖拽层遮挡的问题。
+- **2026-12-16**：适配上游 Tela **`v0.5.22`**（`tela.dll` / `tela_*` C API、原生 UTF-8 中文路径、CUDA Graph + PDL 加速、Windows WDDM 显存保护、未裁剪 Comfy-Org 底模与 `res_2s` 采样器），同时向后兼容旧版 `h3.dll`。
 - **2026-12-10**：在插件内部透明接入 Tela 加速引擎，支持一采及 SelfLift 6+2 二采、分段 Drift-Control 动态前缀遮罩、原音锁定以及 LoRA 透传；新增 **MiniMax H3 加载 LoRA** 节点并自动兼容 ComfyUI 内置 LoRA 加载器，未启用或遇到不支持配置时自动回退 ComfyUI 原生采样。
 
 一个为 ComfyUI 原生 **MiniMax H3 Reference to Video** 工作流设计的可视化参考素材时间线。它将参考视频、视频原声、固定 Guide、独立图片和独立音频集中到一个类似剪辑软件的界面中。
