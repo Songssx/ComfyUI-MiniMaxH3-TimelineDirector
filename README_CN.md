@@ -56,7 +56,8 @@
   - **Windows x64 预编译包（推荐，开箱即用）**：从 GitHub Release 下载 [**tela-director-windows-x86_64-cu13.zip**](https://github.com/Songssx/ComfyUI-MiniMaxH3-TimelineDirector/releases/download/tela-runtime-v0.5.22/tela-director-windows-x86_64-cu13.zip)（基于 Tela `v0.5.22`，支持 RTX 30/40/50 系及 A100/H100，`sm_80/86/89/90/120`，适配 PyTorch `cu130` 或 CUDA 13 Toolkit；启用 CUDA Graph、PDL、Windows WDDM 显存保护与未裁剪 Comfy-Org 底模支持），直接解压到插件根目录 `ComfyUI/custom_nodes/ComfyUI-MiniMaxH3-TimelineDirector/`（使 `tela_runtime/director/tela.dll` 就位；同时向后兼容旧版 `h3.dll`），重启 ComfyUI 即自动生效。
   - **自行编译 / Linux**：可基于上游 [sfumato-ai/tela](https://github.com/sfumato-ai/tela) `v0.5.22` 应用本仓库 [tela_handoff.patch](tela_handoff.patch) 编译 `tela.dll` / `libtela.so`，放入 `tela_runtime/director/` 或通过环境变量 `TIMELINE_DIRECTOR_TELA_LIB` 指定完整路径。
   - 默认自动根据当前剩余显存规划常驻 DiT block 数量与流式换页；如需手动设定显存上限，可在启动 ComfyUI 前设置 `TELA_VRAM_BUDGET`（例如 `16gb`、`12gb`）。
-  - 如需临时关闭 Tela 做原生对比，可设置 `TIMELINE_DIRECTOR_DISABLE_TELA=1`。
+  - **节点开关（推荐，无需重启）**：在模型线上插入 **MiniMax H3 Tela 加速开关**（`MiniMaxH3TelaSwitch`），把 `启用 Tela 加速` 打开/关闭即可。推荐接在 LoRA / SigmaShift 之后、采样器之前（或该段 MODEL 线上的任意位置）；默认开启，下一次运行生效。关闭后该 MODEL 分支走原生采样，日志回退原因会写 `disabled by MiniMaxH3TelaSwitch`；不改变模型、LoRA 与采样参数。
+  - 如需整进程临时关闭 Tela 做原生对比，仍可设置 `TIMELINE_DIRECTOR_DISABLE_TELA=1`（全局总开关，优先级高于节点开关）。
 
 ### Tela 避坑与生效检查（必看）
 
