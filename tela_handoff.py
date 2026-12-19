@@ -32,6 +32,10 @@ _RUNTIME_ROOT = _PLUGIN_ROOT / "tela_runtime"
 _DRIFT_CONTROL_KEY = "minimax_h3_timeline_drift_control_av"
 _TELA_LORAS_KEY = "minimax_h3_timeline_tela_loras"
 _TELA_LORA_PATCH_UUID_KEY = "minimax_h3_timeline_tela_lora_patch_uuid"
+# MiniMaxH3SigmaShift replaces only this object; model_shifts_and_scale()
+# reads its shift/audio_shift/audio_scale and forwards them to the Tela request.
+_TELA_ALLOWED_OBJECT_PATCHES = frozenset({"model_sampling"})
+_TELA_MODEL_ENABLED_KEY = "minimax_h3_timeline_tela_enabled"
 _VALID_LORA_MODES = ("auto", "branch", "fold", "ref")
 _SEGMENT_KINDS = ("text", "cond", "cond_audio", "ref_img", "ref_audio", "audio", "video")
 _DLL_DIR_HANDLES: list[Any] = []
@@ -253,7 +257,8 @@ def _is_minimax_h3_model(model: Any) -> bool:
 
 def extract_tela_loras(model: Any) -> tuple[tuple[str, float, str], ...] | None:
     """Return accounted Tela LoRA entries, ``()`` if unpatched, or ``None`` if untracked patches exist."""
-    if getattr(model, "object_patches", None):
+    object_patches = getattr(model, "object_patches", None) or {}
+    if any(name not in _TELA_ALLOWED_OBJECT_PATCHES for name in object_patches):
         return None
     if getattr(model, "weight_wrapper_patches", None):
         return None
@@ -362,6 +367,17 @@ def install_builtin_lora_tracker() -> None:
 
 def tela_disabled() -> bool:
     return os.environ.get("TIMELINE_DIRECTOR_DISABLE_TELA", "0").strip().lower() in ("1", "true", "yes", "on")
+
+
+def tela_enabled_for_model(model: Any) -> bool:
+    """Per-branch switch from MiniMaxH3TelaSwitch; default is enabled when absent."""
+    options = getattr(model, "model_options", None)
+    if not isinstance(options, dict):
+        return True
+    value = options.get(_TELA_MODEL_ENABLED_KEY, True)
+    if isinstance(value, str):
+        return value.strip().lower() not in ("0", "false", "no", "off")
+    return bool(value)
 
 
 def _detect_api_prefix(dll: Any) -> str | None:
@@ -544,6 +560,8 @@ def check_tela_eligibility(
     """
     if tela_disabled():
         return None, None, "disabled by TIMELINE_DIRECTOR_DISABLE_TELA"
+    if not tela_enabled_for_model(model):
+        return None, None, "disabled by MiniMaxH3TelaSwitch"
     if find_director_library() is None:
         return None, None, "patched Tela library not found"
     if highres_tiling:
@@ -611,7 +629,7 @@ def check_tela_eligibility(
 
 def can_use_tela_single_stage(model: Any, sampler: Any, sigmas: Any) -> bool:
     """Fast pre-check during graph expansion (before conditioning is encoded)."""
-    if tela_disabled() or find_director_library() is None:
+    if tela_disabled() or not tela_enabled_for_model(model) or find_director_library() is None:
         return False
     if not _is_minimax_h3_model(model):
         return False
@@ -1067,3 +1085,35 @@ class MiniMaxH3LoraLoader:
         patched_model, _ = comfy.sd.load_lora_for_models(model, None, lora, float(strength_model), 0.0)
         record_tela_lora(model, patched_model, lora_path, float(strength_model), mode=str(apply_mode))
         return (patched_model,)
+
+
+class MiniMaxH3TelaSwitch:
+    """Turn internal Tela acceleration on or off for the connected H3 MODEL branch."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "model": ("MODEL",),
+                "enabled": ("BOOLEAN", {
+                    "default": True,
+                    "label_on": "Tela ON",
+                    "label_off": "Tela OFF",
+                    "tooltip": "On: allow Tela acceleration when eligible. Off: force the native ComfyUI sampler path for this MODEL branch.",
+                }),
+            }
+        }
+
+    RETURN_TYPES = ("MODEL",)
+    RETURN_NAMES = ("model",)
+    FUNCTION = "switch"
+    CATEGORY = "MiniMax H3"
+    DESCRIPTION = "Switch internal Tela runtime acceleration on or off for the connected H3 MODEL branch without restarting ComfyUI. Place it after the LoRA or SigmaShift node (or anywhere on the MODEL wire before the sampler); changes apply to the next run."
+    SEARCH_ALIASES = ["tela switch", "tela on off", "tela toggle", "disable tela", "tela acceleration"]
+
+    def switch(self, model, enabled=True):
+        if model is None:
+            raise ValueError("MiniMaxH3TelaSwitch requires a MiniMax H3 MODEL input")
+        switched = model.clone()
+        switched.model_options[_TELA_MODEL_ENABLED_KEY] = bool(enabled)
+        return (switched,)
